@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Stop recompiling the Arduino framework whenever the build metadata changes:
+  `generate_version.py` now also runs as a PlatformIO `post:` script and adds
+  the Git commit, working-tree status and optional `SOURCE_DATE_EPOCH` time to
+  project sources only. Without the `post:` entry it warns and keeps the old
+  global defines.
 - Linked the retained-branch audit from README.md and docs/README.md by its GitHub URL, as sibling libraries do, because the file is not a Doxygen input; this fixes the docs job unresolved-reference errors.
 - Unified author, copyright and contact metadata: THYMOS Solution s.r.o., Jan Havelka, info@thymos.cz.
 

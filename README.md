@@ -524,7 +524,9 @@ images, Doxygen, and the host compiler still vary over time; builds are not
 claimed bit-reproducible. Generated core-header metadata uses deterministic
 `"unknown"` fallbacks; PlatformIO supplies UTC date/time only when
 `SOURCE_DATE_EPOCH` is set, while continuing to report the Git commit and
-working-tree status.
+working-tree status. `scripts/generate_version.py` runs as both `pre:` and
+`post:` extra scripts; the `post:` run adds this metadata to project sources
+only, so a new commit or a dirty tree does not rebuild the framework.
 
 On Windows hosts with Win32 long-path support disabled, keep the wrapper's
 short default or explicitly set `PLATFORMIO_CORE_DIR` to another short,
