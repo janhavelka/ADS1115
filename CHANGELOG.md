@@ -344,6 +344,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [2.0.0] - 2026-07-19
 
+**Compatibility**
+
+- Existing error enum numeric values remain unchanged; `CANCELLED`,
+  `CONFIG_UNKNOWN`, `RESULT_NOT_AVAILABLE`, `TOKEN_MISMATCH`, and
+  `INDETERMINATE` are appended.
+- The 1.x `Config`, blocking, direct setter/register, and staged-job APIs remain
+  available for diagnostic/source migration, but lifecycle, verification,
+  health admission, continuous reads, and shutdown behavior changed. Review
+  "Migrating From 1.x And Advanced Diagnostics" in `README.md` before updating
+  production callers.
+
 ### Added
 
 - Fixed-memory owner API: `bind()`, tokened `startInitialize()`,
@@ -402,18 +413,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pioarduino espressif32 to the exact `54.03.20` archive, and ESP-IDF CI to the
   `v5.3.5` image digest. Host runner/compiler variability remains explicit.
 
-### Compatibility
-
-- Existing error enum numeric values remain unchanged; `CANCELLED`,
-  `CONFIG_UNKNOWN`, `RESULT_NOT_AVAILABLE`, `TOKEN_MISMATCH`, and
-  `INDETERMINATE` are appended.
-- The 1.x `Config`, blocking, direct setter/register, and staged-job APIs remain
-  available for diagnostic/source migration, but lifecycle, verification,
-  health admission, continuous reads, and shutdown behavior changed. Review
-  "Migrating From 1.x And Advanced Diagnostics" in `README.md` before updating
-  production callers.
-
-### Validation limits
+**Validation limits**
 
 - No 2.0 hardware evidence at release. Final boards, analog accuracy, shared-bus
   contention, cancellation/timeout, electrical faults, and production workload
@@ -519,47 +519,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.0.0] - 2026-04-05
 
+Includes earlier development work that had no separate published release.
+
+### Added
+
+- Public lifecycle introspection helpers: `isInitialized()` and `getConfig()`.
+- Public tracked raw-register helpers: `readRegister16()` and `writeRegister16()`.
+- `Err::MEASUREMENT_NOT_READY` alias for cross-library uniformity.
+- Granular I2C transport status codes: `I2C_NACK_ADDR`, `I2C_NACK_DATA`, `I2C_TIMEOUT`, and `I2C_BUS`.
+- `CommandHandler.h` example helper for serial command parsing (`cmd::readLine`, `cmd::match`, `cmd::parseInt`).
+- `HealthDiag.h` example helper with verbose health diagnostics, color-coded output, snapshots, diffs, and `HealthMonitor` class for continuous monitoring.
+
 ### Changed
+
 - Promoted to v1.0.0 as a feature-complete, production-oriented API-stable candidate pending dated hardware validation evidence.
 - Hardware/build validation status must be tracked through explicit run logs,
   not inferred from this changelog entry.
 
-### Earlier development work
+**Earlier development work**
 
-Includes earlier development work that had no separate published release.
-
-#### Added
-- Public lifecycle introspection helpers: `isInitialized()` and `getConfig()`.
-- Public tracked raw-register helpers: `readRegister16()` and `writeRegister16()`.
-- `Err::MEASUREMENT_NOT_READY` alias for cross-library uniformity.
-
-#### Changed
 - `end()` now best-effort returns the ADC to single-shot idle and clears cached conversion state.
 - `recover()` now clears conversion state and re-applies cached configuration after the tracked probe succeeds.
 - Bringup CLI now exposes `reg` / `wreg` diagnostics for raw register inspection and service writes.
-
-#### Added
-- Granular I2C transport status codes: `I2C_NACK_ADDR`, `I2C_NACK_DATA`, `I2C_TIMEOUT`, and `I2C_BUS`.
-
-#### Changed
 - Documented the newer transport contract in the README, including granular `I2C_*` status mapping, `i2cUser` usage, and manager-owned timeout guidance.
 - `examples/common/I2cTransport.h` now uses `TwoWire*` via `i2cUser`, validates buffer parameters, and treats per-call `timeoutMs` as advisory.
 - Added native coverage for raw transport parameter validation.
-
-#### Fixed
-- `_i2cWriteRaw()` and `_i2cWriteReadRaw()` now reject null and zero-length transactions before calling the injected transport.
-
-#### Added
-- `CommandHandler.h` example helper for serial command parsing (`cmd::readLine`, `cmd::match`, `cmd::parseInt`).
-- `HealthDiag.h` example helper with verbose health diagnostics, color-coded output, snapshots, diffs, and `HealthMonitor` class for continuous monitoring.
-
-#### Changed
 - `I2cScanner.h` upgraded: advanced table-format scan, bus recovery via `recoverBus()`, timeout support, yield() calls, common address hints, `LOG_SERIAL` macro usage.
 - `I2cTransport.h` upgraded: `TwoWire*` via user pointer (no global Wire), null pointer checks, 128-byte buffer validation, detailed per-error-code mapping, `ARDUINO_ARCH_ESP32` guards.
 - `BusDiag.h` updated to use `i2c_scanner::scan(Wire)` and include `<Wire.h>`.
 - `Log.h`: added `LOGV` runtime-verbose macro, ESP32-S3 USB CDC delay in `log_begin()`.
 - `BuildConfig.h`: added Doxygen header comment block.
 - `main.cpp` example updated to use `bus_diag::scan()`, set `cfg.i2cUser = &Wire`, corrected includes.
+
+### Fixed
+
+- `_i2cWriteRaw()` and `_i2cWriteReadRaw()` now reject null and zero-length transactions before calling the injected transport.
 
 ## [0.2.0] - 2026-03-01
 
