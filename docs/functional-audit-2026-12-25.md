@@ -14,6 +14,8 @@ Compiled the checked-in core as C++11 using g++ with a local injected register b
 
 ## 1. Continuous readiness is premature after increasing data rate
 
+**Medium severity.** The fake bus was still on its 139 ms conversion when the driver reported ready at 6 ms. The risk is a stale sample during a rate increase. This test did not observe a physical ADC.
+
 [`src/ADS1115.cpp:1920-1939`](https://github.com/janhavelka/ADS1115/blob/3a1ac30b6e16f1e7da15e5f98dd524ee9f688c30/src/ADS1115.cpp#L1920-L1939) · [`src/ADS1115.cpp:2700-2713`](https://github.com/janhavelka/ADS1115/blob/3a1ac30b6e16f1e7da15e5f98dd524ee9f688c30/src/ADS1115.cpp#L2700-L2713) · [`src/ADS1115.cpp:1577-1595`](https://github.com/janhavelka/ADS1115/blob/3a1ac30b6e16f1e7da15e5f98dd524ee9f688c30/src/ADS1115.cpp#L1577-L1595) · [`src/ADS1115.cpp:2344-2347`](https://github.com/janhavelka/ADS1115/blob/3a1ac30b6e16f1e7da15e5f98dd524ee9f688c30/src/ADS1115.cpp#L2344-L2347) · [`docs/reference/pdf-extracted-md/ADS111x_datasheet_revE.md:1127-1130`](https://github.com/janhavelka/ADS1115/blob/3a1ac30b6e16f1e7da15e5f98dd524ee9f688c30/docs/reference/pdf-extracted-md/ADS111x_datasheet_revE.md#L1127-L1130) · [`include/ADS1115/ADS1115.h:558-565`](https://github.com/janhavelka/ADS1115/blob/3a1ac30b6e16f1e7da15e5f98dd524ee9f688c30/include/ADS1115/ADS1115.h#L558-L565)
 
 **Reproduction** Initialize continuous conversion at 8 SPS and call setDataRate(SPS_860) just after an old conversion starts. Advance the clock by 6 ms and call readConversionReady() before reading the conversion register.
@@ -24,13 +26,15 @@ Compiled the checked-in core as C++11 using g++ with a local injected register b
 
 **Regression test** Model a continuous 8 SPS conversion underway during a successful switch to 860 SPS. Verify readiness stays false through the old period and becomes true only after a new-period completion. Repeat via writeConfig() and rapid successive rate changes.
 
-## 2. Single-shot latest read can leave the driver permanently busy
+## 2. Single-shot latest read can block subsequent direct starts
+
+**Medium severity.** The direct single-shot path can stall after an externally verified read. The driver can recover through `service()` or `tick()`, which rearms the timer for the next readiness check.
 
 [`include/ADS1115/ADS1115.h:596-602`](https://github.com/janhavelka/ADS1115/blob/3a1ac30b6e16f1e7da15e5f98dd524ee9f688c30/include/ADS1115/ADS1115.h#L596-L602) · [`src/ADS1115.cpp:1560-1575`](https://github.com/janhavelka/ADS1115/blob/3a1ac30b6e16f1e7da15e5f98dd524ee9f688c30/src/ADS1115.cpp#L1560-L1575) · [`src/ADS1115.cpp:1650-1677`](https://github.com/janhavelka/ADS1115/blob/3a1ac30b6e16f1e7da15e5f98dd524ee9f688c30/src/ADS1115.cpp#L1650-L1677) · [`src/ADS1115.cpp:1441-1453`](https://github.com/janhavelka/ADS1115/blob/3a1ac30b6e16f1e7da15e5f98dd524ee9f688c30/src/ADS1115.cpp#L1441-L1453) · [`src/ADS1115.cpp:2405-2409`](https://github.com/janhavelka/ADS1115/blob/3a1ac30b6e16f1e7da15e5f98dd524ee9f688c30/src/ADS1115.cpp#L2405-L2409)
 
 **Reproduction** Using Config::nowMs, start a direct single-shot conversion, wait its conversion interval, independently verify OS idle with readConfig(), then use the documented readLatestRaw() bypass. Advance the clock and call readConversionReady() or startConversion() again.
 
-**Observed behavior** The raw sample is returned successfully but the driver clears its start timestamp while leaving conversionStarted true. Single-shot readiness never rearms that timestamp, so readiness remains false indefinitely and every subsequent direct start reports BUSY even though the hardware is idle. Calling service() or resetting the driver is needed to escape this otherwise valid sequence.
+**Observed behavior** The raw value is returned and `_conversionStartMsValid` is cleared while `_conversionStarted` remains true. Direct readiness polling cannot rearm the timestamp, so a new direct start reports `BUSY`. In the host retest, one `service()` call rearmed the timer and another after a full conversion interval allowed the next start.
 
 **Recommended fix** Maintain a valid in-flight timestamp until the driver explicitly verifies hardware idle, or reconcile and clear the single-shot activity latch when consuming an externally established ready sample. Ensure readiness polling can recover the latch without a separate service call.
 
