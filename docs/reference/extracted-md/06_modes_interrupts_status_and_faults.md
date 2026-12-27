@@ -7,7 +7,7 @@ Source: ADS111x datasheet Rev. E, p. 18.
 | Mode | Config | Behavior |
 | --- | --- | --- |
 | Single-shot / power-down | `MODE=1` | Default. Device powers down after a conversion. Write `OS=1` to start one conversion. |
-| Continuous | `MODE=0` | Device continuously converts at the selected data rate. Writing new config starts conversions with the new settings after current conversion behavior completes. |
+| Continuous | `MODE=0` | The current conversion finishes with its original settings. The next conversion uses the new configuration. |
 
 ## Status polling
 
@@ -32,15 +32,16 @@ ADS1114 and ADS1115 include a programmable digital comparator. ADS1113 does not.
 | `Lo_thresh`, `Hi_thresh` | Signed threshold values in conversion-code format. |
 
 The ALERT/RDY pin can also be configured for conversion-ready signaling by
-setting Hi_thresh MSB to 1 and Lo_thresh MSB to 0. In continuous conversion the
-ready pulse can be approximately 8 us, so polling tasks can miss it unless the
-hardware path uses an interrupt-capable input, latching, or OS-bit polling.
+setting Hi_thresh MSB to 1 and Lo_thresh MSB to 0. In continuous mode each
+conversion produces a pulse of about 8 µs. Use external edge capture to count
+individual completions. OS indicates ongoing activity and cannot distinguish
+successive samples. The driver's continuous readiness check uses elapsed time.
 Ready signaling also requires `COMP_QUE` to be enabled; `COMP_QUE=11b`
 disables the output. `COMP_POL` controls active-low versus active-high
 ready-pulse polarity, and the open-drain pin needs a pullup. `COMP_MODE` and
 `COMP_LAT` do not affect conversion-ready behavior.
 
-Source: ADS111x datasheet Rev. E, pp. 16-17, 26-27.
+See TI SBAS444E §§7.3.8, 7.4.2.2 and Table 8-3.
 
 ## Clear behavior
 

@@ -6,10 +6,11 @@ The core is framework-neutral. `include/` and `src/` contain no Arduino,
 ESP-IDF, FreeRTOS, GPIO, logging, global bus, or framework-delay dependency.
 I2C is injected and non-owning.
 
-For production shared-bus use, bind `DriverConfig` and `DeviceProfile`, schedule
-tokened operations with `start*()`, and call `poll(nowMs, budget)` from the sole
-I2C owner. `poll()` is the only owner-safe API that invokes transport callbacks.
-Start, cancel, result consumption, `unbind()`, and `end()` are bus-silent.
+For production shared-bus use, bind `DriverConfig` and `DeviceProfile` and
+schedule tokened operations from the sole I2C owner. Only `poll(nowMs, budget)`
+performs transfers in that lifecycle. Starting an owner operation, cancelling,
+consuming results, `unbind()` and `end()` are bus-silent. The direct compatibility
+method `startConversion()` writes CONFIG immediately.
 
 The native example under `examples/esp_idf/basic` remains a diagnostic CLI. It
 uses `app_main`, `driver/i2c_master.h`, `esp_timer`, FreeRTOS delays, IDF GPIO,
@@ -24,8 +25,7 @@ The application must provide:
 1. One owner for the I2C master bus/device handle.
 2. External serialization across all ADS1115 calls and shared-bus clients.
 3. `i2cWrite` and `i2cWriteRead` callbacks that honor the supplied timeout.
-4. A monotonic millisecond timestamp passed consistently to `start*()` and
-   `poll()`.
+4. A shared monotonic millisecond timebase for owner starts and `poll()`.
 5. Owner policy for admission, retries, backoff, bus recovery, reset, and device
    health. Driver `OFFLINE` is passive diagnostics only.
 6. Board-owned pins, pull-ups, clock rate, and optional ALERT/RDY handling.
@@ -71,7 +71,8 @@ retries, and scheduler jitter in the owner deadline.
 
 CONFIG comparison masks dynamic OS/status bits when checking writable fields,
 but single-shot initialization/replay and shutdown also require a separate OS
-idle check. Typed reads verify CONFIG and OS before fetching conversion data.
+idle check. Owner `startRead()` supports single-shot mode only. Its poll steps
+verify CONFIG and OS before fetching conversion data.
 ADS1115 has no ID register, so success proves address/register plausibility,
 not identity. Use a fixed board address inventory and final-board HIL.
 
@@ -114,10 +115,10 @@ do not prove precise address-NACK versus data-NACK classification.
 
 ## Verification Scope
 
-The Arduino PlatformIO stack and independently pinned native ESP-IDF CI
-baseline are documented with the complete command set in the
-[`README`](../README.md#validation-and-reproducibility). Local claims require
-actual command output; configured CI is not evidence that an unobserved local
-command passed. Native ESP-IDF target HIL and final-board electrical, fault,
-cancellation, shared-bus, and workload validation remain in
+The [README](../README.md#validation-and-reproducibility) lists the Arduino
+and native ESP-IDF toolchain pins and local commands. The
+[CI workflow](https://github.com/janhavelka/ADS1115/blob/main/.github/workflows/ci.yml)
+defines the complete build and package checks. Native ESP-IDF target HIL
+and final-board electrical, fault, cancellation, shared-bus and workload
+validation remain in
 [`OPEN_ITEMS.md`](OPEN_ITEMS.md).

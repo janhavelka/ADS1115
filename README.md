@@ -1,40 +1,42 @@
 # ADS1115 Driver Library
 
 Framework-neutral ADS1115 16-bit ADC driver for ESP32-S2 and ESP32-S3 Arduino
-and ESP-IDF consumers. The library never owns the I2C bus: applications inject
-transport callbacks and retain ownership of handles, pins, locking, clock rate,
-timeouts, recovery, retries, and scheduling.
+and ESP-IDF consumers. Applications inject transport callbacks and retain
+ownership of handles, pins, locking, clock rate, timeouts, recovery, retries
+and scheduling.
 
-The production surface is a fixed-memory, owner-polled operation engine:
-`bind()` / `start*()` / `poll()` / `takeResult()` / `unbind()`. A compatibility
-surface of synchronous facades and direct register setters is retained for
-bring-up and service tools. Outstanding hardware qualification is tracked in
-[`docs/OPEN_ITEMS.md`](docs/OPEN_ITEMS.md).
+For production, a single bus owner starts each operation, advances it with
+`poll()` and consumes the result once. The driver uses fixed memory. Synchronous
+calls and direct register access are available for bring-up and diagnostics.
 
-This README describes version 2.0.2. See [`CHANGELOG.md`](CHANGELOG.md) for the
-release history and any subsequent unreleased changes.
+This guide follows the checked-out source. **The v2.0.2 tag predates the
+conversion readiness fixes.** See [Unreleased in the changelog](CHANGELOG.md)
+for changes since that release.
 
 ## Production Contract
 
-Use this lifecycle in a serialized I2C owner task:
+Run the following sequence in a serialized I2C owner task. For each accepted
+operation, keep polling until `done` and check its result before proceeding.
 
 ```text
-bind()                         zero I2C
+bind()                        zero I2C
 startInitialize(...)          zero I2C
 poll(now, transactionBudget)  only owner-safe call that performs I2C
 takeResult(token, result)     zero I2C, exactly once
 
 startRead(...)                zero I2C
 poll(...)                     bounded start / wait / verify / read steps
-takeResult(...)               atomic sample plus provenance
+takeResult(token, result)     check status and sampleValid
 
-startShutdown(...)            explicit hardware-idle operation
+startShutdown(...)            zero I2C, request hardware idle
+poll(...)                     request and verify idle
+takeResult(token, result)     check shutdown succeeded
 unbind()                      zero I2C
 ```
 
 The owner-safe API provides:
 
-- one active hardware operation and one unconsumed terminal result;
+- one operation at a time, with its terminal result retained until consumed;
 - nonzero operation tokens and exactly-once result consumption;
 - absolute, wrap-safe whole-operation deadlines;
 - a caller-selected callback budget per `poll()` call, clamped to three;
@@ -45,7 +47,7 @@ The owner-safe API provides:
   ADC-input microvolts;
 - passive health diagnostics that never suppress owner-authorized I2C.
 
-All driver calls require external serialization. No public API is ISR-safe.
+Serialize all driver calls externally and keep them out of interrupt handlers.
 
 ## Features
 
@@ -66,32 +68,29 @@ All driver calls require external serialization. No public API is ISR-safe.
 
 ## Scope And Project Status
 
-The native ESP-IDF example is a diagnostic CLI; the complete production
-owner-loop example uses Arduino. The same core owner API is available to both
-frameworks, but a dedicated native ESP-IDF production owner-loop example is not
-currently included.
+Both frameworks use the same core owner API. The Arduino owner loop shows
+shared-bus integration. The native ESP-IDF example provides a diagnostic CLI.
 
 Production acquisition intentionally supports one single-shot request at a
 time, using CONFIG polling. Continuous acquisition and the legacy GPIO
 readiness shortcut are diagnostic surfaces. Channel scanning, buffering,
 interrupt scheduling, sample timestamps, calibration, and bus recovery policy
-belong to the application. These are API scope limits, not unfinished core
-implementations. Board and workload qualification remains in
+belong to the application. Board and workload qualification remains in
 [`docs/OPEN_ITEMS.md`](docs/OPEN_ITEMS.md).
 
 ## Installation
 
-The framework-neutral core requires C++11. Repository examples build as C++17.
-Pin production dependencies to an approved tag or full commit instead of
-tracking a moving branch. The following example installs version `v2.0.2`:
+The framework-neutral core requires C++11. Repository examples use C++17.
+Pin production dependencies to an approved tag or full commit. For example,
+this PlatformIO pin includes both readiness fixes and the updated owner example.
 
 ```ini
 lib_deps =
-  https://github.com/janhavelka/ADS1115.git#v2.0.2
+  https://github.com/janhavelka/ADS1115.git#cbb0f6ed43f90fc3bb79a7101512dbbfb3d72b14
 ```
 
 For ESP-IDF, place the repository under the application's `components/`
-directory and pin it, for example with a submodule checked out at `v2.0.2`.
+directory and pin the same revision, for example with a Git submodule.
 The native component example is under `examples/esp_idf/basic`. A source-vendored
 installation must preserve both `include/ADS1115/` and `src/`.
 
@@ -120,9 +119,12 @@ NACK to avoid reconciliation.
 ## Owner-Safe Quick Start
 
 Transport callbacks must serialize the shared bus and honor the supplied
-timeout. The complete Arduino implementation is in
-`examples/02_owner_safe_poll/main.cpp`; its owner loop advances at most one I2C
-callback per pass.
+timeout. The Arduino example in `examples/02_owner_safe_poll/main.cpp`
+runs at most one I2C callback per pass. It subtracts mutex wait time from
+the callback budget before setting the Wire timeout. On ESP32 a pointer
+write with `endTransmission(false)` and the following `requestFrom()` form
+one combined transfer. Serialize all access to the same Wire instance and
+verify the complete callback latency on the target.
 
 ```cpp
 #include "ADS1115/ADS1115.h"
@@ -242,18 +244,20 @@ use a successful `startRecover()` operation to replay and verify the profile.
 
 ## Operations, Budgets, And Results
 
-Every `start*()` call is bus-silent and returns `Err::IN_PROGRESS` plus a token
-when accepted. `poll(nowMs, maxTransactions)` is the only owner-safe call that
+The five owner operations below return `Err::IN_PROGRESS` and a token when
+accepted. Starting them is bus-silent. The direct compatibility call
+`startConversion()` writes CONFIG immediately.
+`poll(nowMs, maxTransactions)` is the only owner-safe call that
 touches I2C. A budget of zero is bus-silent; values above three are clamped.
 Conversion-time wait polls consume zero callbacks.
 
 | Operation | Callback sequence | Callbacks |
 | --- | --- | ---: |
-| Initialize | probe, idle reconciliation if needed, 3 writes, 3 readbacks | 7 normally; 8 + idle polls during reconciliation |
-| Apply profile | idle reconciliation if needed, 3 writes, 3 readbacks | 6 normally; up to 8 + idle polls during reconciliation |
-| Recover | tracked probe, idle reconciliation if needed, 3 writes, 3 readbacks | 7 normally; 8 + idle polls during reconciliation |
-| Single-shot read | start CONFIG write, masked CONFIG verification, conversion read | 2 + readiness polls |
-| Shutdown | single-shot CONFIG write, idle wait, CONFIG/OS verification | 1 + readiness polls |
+| `startInitialize()` | tracked probe, idle reconciliation if needed, 3 writes, 3 readbacks | 7 normally, 8 + idle polls during reconciliation |
+| `startApplyProfile()` | conditional probe and idle reconciliation, 3 writes, 3 readbacks | 6 normally, 7 with probe alone, 8 + idle polls during reconciliation |
+| `startRecover()` | tracked probe, idle reconciliation if needed, 3 writes, 3 readbacks | 7 normally, 8 + idle polls during reconciliation |
+| `startRead()` | single-shot CONFIG write, masked CONFIG verification, conversion read | 2 + readiness polls |
+| `startShutdown()` | single-shot CONFIG write, idle wait if needed, CONFIG/OS verification | 1 + readiness polls |
 
 A single-shot read normally needs three callbacks, because the driver waits the
 full worst-case conversion interval before its first readiness poll. A device
@@ -355,8 +359,8 @@ readiness verification, and profile-changing cancellations/timeouts, retain
 `UNKNOWN`/dirty diagnostics when hardware may have changed; recover before the
 next typed read. A blocking facade can therefore return `TIMEOUT` or
 `CLOCK_STALLED` while the operation is still `RECONCILING`; continue owner
-`poll()` calls with advancing time and consume `activeOperationToken()` before
-starting another operation.
+`poll()` calls with advancing time until `done`, then call `takeResult()` with
+the token from `activeOperationToken()` before starting another operation.
 
 ## Units And Pure Helpers
 
@@ -427,17 +431,10 @@ The affected address remains available through
 `SettingsSnapshot::hardwareConfigDirtyAddress`. Only a complete verified replay
 clears the dirty state.
 
-## Migration From v2.0.1 To v2.0.2
-
-Version 2.0.2 retains the owner-polled API while correcting uncertainty, sample
-validity, and recovery behavior. Keep honoring operation results and
-hardware-config-dirty state, and review the [2.0.2 notes](CHANGELOG.md) before
-upgrading. The older 1.x compatibility surface is described below.
-
 ## Migrating From 1.x And Advanced Diagnostics
 
-The 1.x surface remains available for migration, bring-up, and service tools,
-but its behavior has intentionally hardened in 2.0:
+Version 2 retains the 1.x API for migration, bring-up and service tools.
+Review the following behavior changes before upgrading.
 
 | Surface | 2.0 contract |
 | --- | --- |
@@ -483,12 +480,8 @@ configuration-trust behavior changed.
 | Example | Intent | Limits |
 | --- | --- | --- |
 | `examples/02_owner_safe_poll/` | Production ownership pattern: static mutex, shared-bus timeout enforcement, tokened operations, one callback per scheduler pass, and two bounded owner-driven recovery attempts before failure is latched. | Example pins, recovery policy, and sample channel meaning must be replaced by the product profile. |
-| `examples/01_basic_bringup_cli/` | The diagnostic Arduino bring-up CLI and HIL console, including `own ...` commands for explicit owner lifecycle exercise. | Includes no shared-bus mutex and is not a production bus manager. |
+| `examples/01_basic_bringup_cli/` | The diagnostic Arduino bring-up CLI and HIL console, including `own ...` commands for exercising the owner lifecycle. | It has no shared-bus mutex and it is not a production bus manager. |
 | `examples/esp_idf/basic/` | Native IDF `app_main`, `i2c_master`, fixed-buffer diagnostic CLI, `esp_timer`, and FreeRTOS integration. | Externally serialized demo with coarse `esp_err_t` mapping; it does not include a shared-bus mutex. |
-
-The Arduino diagnostic CLI can exercise owner lifecycle calls, but it is not a production bus manager.
-It deliberately does not supply the production mutex or scheduling policy shown by
-`examples/02_owner_safe_poll/`.
 
 `examples/common/` is example-only glue and is not part of the library.
 
@@ -505,8 +498,9 @@ It deliberately does not supply the production mutex or scheduling policy shown 
    unbinding active work. If hardware idle is required, complete a successful
    shutdown first. A quiet interval alone cannot stop continuous or uncertain
    conversion activity; unbinding only discards local state.
-6. PGA full-scale selection does not change ADS1115 absolute input limits.
-   Keep analog pins within the powered-device datasheet limits.
+6. Keep each analog input between GND and VDD during operation, including
+   both pins of a differential pair. The PGA sets code scaling. The absolute
+   maximum ratings are stress limits (TI SBAS444E §§5.1, 5.3).
 7. The ADDR pin is continuously sampled. Board strap choice and I2C/ALERT pull-up
    sizing are electrical design inputs, not driver policy.
 8. The application owns power sequencing. The datasheet requires roughly 50 us
@@ -517,16 +511,15 @@ It deliberately does not supply the production mutex or scheduling policy shown 
    +/-0.256 V ranges, so buffer high-impedance sources or accept a gain error
    that no readback can detect.
 10. The driver never issues the I2C general-call reset (`0x06` to address `0x00`).
-   A general call resets every device on the bus, which is a bus-owner decision.
-   Issue it from the application when a hard device reset is required.
+   The command can reset other devices that implement it. The bus owner must
+   account for all responders before using it (TI SBAS444E §7.5.1.2).
 
 ## Validation And Reproducibility
 
-The [2026-09-12 CI run for `4a1c4aa`](https://github.com/janhavelka/ADS1115/actions/runs/34684794645)
-passed all nine jobs: 218 native tests, four Arduino firmware builds, native
-ESP-IDF builds for ESP32-S2 and ESP32-S3, documentation, and package/contract
-validation. This is build and host-test evidence for that commit; physical
-qualification remains open.
+Check the [CI runs](https://github.com/janhavelka/ADS1115/actions/workflows/ci.yml)
+for the exact revision you plan to use. The workflow covers native tests,
+four Arduino firmware builds, two native ESP-IDF targets, documentation and
+package validation.
 
 CI pins PlatformIO Core `6.1.19`, PlatformIO Native `1.2.1`, and the exact
 pioarduino espressif32 `55.03.311` release archive. That Arduino platform
@@ -553,7 +546,7 @@ application-owned directory before the first package installation.
 
 On Windows, replace `python -m platformio` below with `.\scripts\pio.cmd`.
 Run native ESP-IDF commands in an environment with the selected IDF SDK active.
-Configured CI runs:
+Run these checks from the repository root.
 
 ```bash
 python tools/check_core_timing_guard.py
@@ -578,21 +571,17 @@ that the tracked generated `Version.h` is present, unpacks the archive, and
 compiles the packed core with host C++11. Repository-only CI, test, tool, and
 reference files remain outside the consumer archive.
 
-Hardware coverage is not implied by CI. Physical qualification -- calibrated
-analog accuracy, all four address straps, ALERT/RDY and comparator electrical
-behavior, injected faults, shared-bus scheduling, and final-board endurance --
-is tracked in [`docs/OPEN_ITEMS.md`](docs/OPEN_ITEMS.md) and executed with
+For board qualification, use the evidence checklist in [`docs/OPEN_ITEMS.md`](docs/OPEN_ITEMS.md) and the procedure in
 [`docs/ADS1115_HARDWARE_VALIDATION_PLAN.md`](docs/ADS1115_HARDWARE_VALIDATION_PLAN.md).
 
 ## Documentation
 
-- [Retained branch review](https://github.com/janhavelka/ADS1115/blob/main/docs/RETAINED_BRANCH_AUDIT.md) - current implementation coverage and retain/retire workflow
 - [`CHANGELOG.md`](CHANGELOG.md) - release history and 2.0 migration notes
-- `docs/README.md` - index of the `docs/` tree
+- [Documentation index](docs/README.md) - integration, validation and reference material
 - `CONTRIBUTING.md` and `AGENTS.md` - contribution workflow and binding
   engineering rules
-- [`docs/reference/`](docs/reference/) - TI ADS111x Rev. E datasheet and its
-  Markdown transcripts, the authority for all hardware behavior claims
+- [TI ADS111x Rev. E](https://www.ti.com/lit/ds/symlink/ads1115.pdf) - device specifications.
+  The repository keeps a local copy and navigation notes in `docs/reference/`.
 - `doxygen Doxyfile` - warning-enforced generated public API reference
 
 ## License

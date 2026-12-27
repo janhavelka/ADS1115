@@ -59,6 +59,7 @@ Source: ADS111x datasheet Rev. E, pp. 16-17.
 
 ## Register transaction facts
 
-- Register data is always 16 bits.
-- The pointer is sticky, so repeated reads can omit rewriting the pointer if the desired register has not changed.
-- Every register write operation includes the pointer byte and two data bytes.
+- A one-byte write selects the 8-bit pointer without changing register data.
+  The pointer persists until another write selects a register (§7.5.3).
+- Writes to Config or either threshold register send the pointer followed by
+  the 16-bit value, most significant byte first. Conversion is read-only (§8.1).

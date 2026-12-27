@@ -4,6 +4,7 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+Dates follow the [published GitHub releases](https://github.com/janhavelka/ADS1115/releases) in UTC.
 
 ## [Unreleased]
 
@@ -16,16 +17,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   changes preserve time already measured by `service()` or `tick()`.
 - Direct single-shot `readLatestRaw()` preserves active timing so ordinary
   readiness polling can confirm completion and allow the next start.
+- The Arduino owner example now supplies 400 kHz directly to `Wire.begin()`.
+  Changing the clock before the first device handle exists can fail on
+  Arduino-ESP32 3.3.11. The example also keeps the repeated-start transfer
+  together so Wire can release its lock after the read.
 
 ### Changed
 
-- Stop recompiling the Arduino framework whenever the build metadata changes:
-  `generate_version.py` now also runs as a PlatformIO `post:` script and adds
-  the Git commit, working-tree status and optional `SOURCE_DATE_EPOCH` time to
-  project sources only. Without the `post:` entry it warns and keeps the old
-  global defines.
-- Linked the retained-branch audit from README.md and docs/README.md by its GitHub URL, as sibling libraries do, because the file is not a Doxygen input; this fixes the docs job unresolved-reference errors.
-- Unified author, copyright and contact metadata: THYMOS Solution s.r.o., Jan Havelka, info@thymos.cz.
+- PlatformIO now applies Git metadata and optional `SOURCE_DATE_EPOCH` time
+  to project sources only, avoiding unnecessary framework rebuilds.
+- The driver reuses its bound transport settings and candidate thresholds.
+  Public signatures are unchanged. Rebuild consumers with the updated headers
+  because the private object layout changed.
+- Unified the author, copyright and contact metadata for THYMOS Solution
+  s.r.o. and Jan Havelka (`info@thymos.cz`).
+- Clarified the owner and direct API contracts, analog operating limits,
+  continuous sampling and hardware evidence requirements.
+
+### Removed
+
+- Duplicate compatibility paths, unused example and test state, and a
+  redundant serial prompt check. The HIL runner still requires a complete
+  prompt for each command.
+- The completed readiness prompt and superseded audit copies. The
+  documentation index links to the original findings in Git history.
 
 ## [2.0.2] - 2026-09-12
 
@@ -58,7 +73,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   writes retain ordering.
 - HIL health capture now checks every complete status/counter/time line and
   any recorded error details, rejecting deleted or partial diagnostic evidence.
-- ESP32 example startup supplies the desired frequency directly to `Wire.begin`.
+- The diagnostic Arduino CLI supplies the desired frequency directly to `Wire.begin`.
   This avoids Arduino-ESP32 3.3.11's false `setClock` failure on a newly opened
   bus with no device handles, which previously stopped initialization before
   any sensor transfer. Native coverage verifies the initialization frequency.
@@ -352,7 +367,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one-file logging configuration shim, redundant CMake version-header
   generation, and the unbuilt TI registry example snapshot.
 
-## [2.0.0] - 2026-07-19
+## [2.0.0] - 2026-07-22
 
 **Compatibility**
 
@@ -461,7 +476,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `stress_mix` HIL validation no longer accepts an earlier progress `fail=0`
   when the final summary reports failures.
 
-## [1.1.0] - 2026-06-02
+## [1.1.0] - 2026-06-03
 
 ### Added
 - ESP-IDF component metadata, generated-version CMake support, and a native
@@ -529,7 +544,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.0.0] - 2026-04-05
 
-Includes earlier development work that had no separate published release.
+Includes work tagged v0.2.1, v0.3.0 and v0.4.0 without separate GitHub releases.
 
 ### Added
 
@@ -602,7 +617,7 @@ Includes earlier development work that had no separate published release.
 - Test Wire.h stub `write(buf, len)` returned `len` instead of actual bytes written
 - Test Wire.h stub `available()` unsigned underflow when `_rxIdx > _rxLen`
 
-## [0.1.0] - 2026-01-19
+## [0.1.0] - 2026-01-20
 
 ### Added
 - ADS1115 driver with injected I2C transport and health tracking

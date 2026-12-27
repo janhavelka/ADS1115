@@ -41,5 +41,6 @@ The datasheet says `ADDR` is sampled continuously. If `ADDR` is tied to SDA, hol
   measurement because negative differential voltages are allowed, but
   common-mode noise attenuation is not offered. A single floating source
   across one such pair remains an ordinary differential measurement.
-- Analog input voltage must remain within the absolute input limits; PGA full-scale range does not override `GND - 0.3 V` to `VDD + 0.3 V` absolute limits.
+- Keep each analog input between GND and VDD in operation (§5.3). The
+  additional 0.3 V beyond each rail in §5.1 is an absolute maximum stress rating.
 - If `ALERT/RDY` is unused, leave it unconnected or tie it to VDD with a weak pullup as appropriate for the board.

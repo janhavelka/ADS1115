@@ -15,8 +15,9 @@ repository's live backlog; current unfinished work is in [`OPEN_ITEMS.md`](OPEN_
 | Operator/reviewer | |
 | Branch, full commit, tag/version | |
 | Worktree and runtime identity clean? | |
-| Firmware build timestamp | |
-| pioarduino / Arduino-ESP32 / ESP-IDF versions | |
+| Firmware build time and image hash | |
+| pioarduino release from build log (Arduino) | |
+| Arduino-ESP32 and bundled ESP-IDF from CLI, or native `idf.py --version` | |
 | Host OS and tool versions | |
 | Exact build/flash/HIL commands | |
 | Compact results file / physical-reference location | |
@@ -57,15 +58,15 @@ List one row per tested setup/family. Split a family when results differ.
 | Area | Required case | Status | Concise observed result | Evidence ID |
 | --- | --- | --- | --- | --- |
 | Identity | Clean commit/version/build match | Pending | | |
-| Arduino HIL | ESP32-S2 targeted/full plan | Pending | | |
-| Arduino HIL | ESP32-S3 targeted/full plan | Pending | | |
+| Arduino HIL | ESP32-S2 targeted and exhaustive runs | Pending | | |
+| Arduino HIL | ESP32-S3 targeted and exhaustive runs | Pending | | |
 | Address | Physical `0x48`, `0x49`, `0x4A`, `0x4B` straps | Pending | | |
 | Address | Expected-absent and unplugged device | Pending | | |
 | Analog | 4 single-ended and 4 differential MUX choices | Pending | | |
 | Analog | 6 PGA ranges with measured safe inputs | Pending | | |
 | Timing | 8 data rates and single-shot readiness | Pending | | |
-| ALERT/RDY | 8, 128, and 860 SPS electrical captures | Pending | | |
-| Comparator | Traditional/window, polarity, latch, queue | Pending | | |
+| ALERT/RDY | 8, 128 and 860 SPS electrical captures if enabled | Pending | | |
+| Comparator | Enabled modes, polarity, latch, queue | Pending | | |
 | Fault | Stuck SDA/SCL, unplug/replug, brownout/reset | Pending | | |
 | Trust/recovery | Raw/partial/ambiguous write, dirty state, resync | Pending | | |
 | Shared bus | Contention, deadlines, cancellation, task cadence | Pending | | |

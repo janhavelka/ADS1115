@@ -41,8 +41,9 @@ Source: ADS111x datasheet Rev. E, p. 25.
 ## Threshold registers
 
 The comparator thresholds are signed two's-complement values in the same code
-format as the conversion register. When PGA settings change, threshold codes
-must be recalculated. Conversion-ready mode is enabled by setting the
+format as the conversion register. To keep voltage trip points fixed when
+gain changes, recalculate the threshold codes. Enable conversion-ready mode
+by setting the
 Hi_thresh MSB to 1 and Lo_thresh MSB to 0, with `COMP_QUE` set to an enabled
 value instead of `11b`. `COMP_POL` still controls ready-pulse polarity;
 `COMP_MODE` and `COMP_LAT` do not control the ready-pulse behavior.

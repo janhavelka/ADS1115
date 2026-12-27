@@ -2,7 +2,7 @@
 
 ## Family differences
 
-Source: ADS111x datasheet Rev. E, pp. 1, 3, 12, 25-27.
+See TI SBAS444E pp. 1, 3, 12, 25–27 and §9.1.2 on p. 29.
 
 | Device | Inputs | PGA | Comparator / ALERT/RDY | Notes |
 | --- | --- | --- | --- | --- |
@@ -15,15 +15,15 @@ Source: ADS111x datasheet Rev. E, pp. 1, 3, 12, 25-27.
 | Topic | Datasheet fact |
 | --- | --- |
 | Primary target | ADS1115. |
-| Register width | All accessible registers are 16 bits. |
+| Register width | An 8-bit write-only pointer selects one of four 16-bit registers on ADS1115. |
 | Byte order | Big-endian, MSB first. |
 | Address range | `0x48` to `0x4B`. |
 | Default Config | `0x8583`. |
 | Clock stretching | ADS111x does not perform clock stretching and never pulls SCL low; other devices on the same bus still may. |
 
-## Not documented in PDFs
+## Register map limits (§8.1 and Table 8-1)
 
-| Missing or ambiguous fact | Source status |
+| Topic | Constraint |
 | --- | --- |
 | A dedicated ADS1115 device-ID register | The ADS111x register map has no ID register. Presence checks must use I2C acknowledgement or sane register read/write behavior. |
 | Read data from unlisted pointer values | Pointer bits are only `00b` through `11b`; bits 7:2 are write-only reserved and must be zero. |

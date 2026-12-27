@@ -21,5 +21,5 @@ comparator/ready behavior, and ADS1113/ADS1114/ADS1115 differences.
 
 | Source | Coverage | Notes |
 | --- | --- | --- |
-| `docs/reference/ADS111x_datasheet_revE.pdf` | 1, 3-6, 12-28, 37 | Primary source for compact notes. |
+| `docs/reference/ADS111x_datasheet_revE.pdf` | 1, 3-6, 12-29, 37 | TI SBAS444E, revised December 2024. Primary source for compact notes. |
 | `docs/reference/pdf-extracted-md/ADS111x_datasheet_revE.md` | Full document | PDF-derived Markdown transcript retained for text search; resolve discrepancies against the PDF. |

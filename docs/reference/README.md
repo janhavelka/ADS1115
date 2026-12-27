@@ -12,5 +12,5 @@ timing, and electrical contract checks.
 The PDF is authoritative. The full and curated transcripts are navigation and
 review aids; apparent extraction differences must be resolved against the PDF.
 
-Current release documentation is in the repository root and the top-level
-`docs/` files listed in `docs/README.md`.
+See the [documentation index](../README.md) for the current driver guide,
+release history and hardware validation procedures.

@@ -22,10 +22,12 @@ Use `docs/ADS1115_HARDWARE_VALIDATION_RESULTS_TEMPLATE.md`. At minimum record:
 
 - start/end time, operator, branch, full commit, tag/version, and clean/dirty
   state;
-- host OS and tool versions, firmware build timestamp, and exact build/flash
+- host OS, tool versions, build time, firmware image hash and exact build/flash
   commands;
-- pioarduino, Arduino-ESP32, and ESP-IDF versions reported by the running
-  firmware;
+- for Arduino, the pioarduino release from the build log and the Arduino-ESP32
+  and bundled ESP-IDF versions from the running CLI's `version` command;
+- for native ESP-IDF, the output of `idf.py --version` and the running
+  firmware's library version;
 - ESP32 board/revision, ADS1115 module/revision, address strap, VDD, bus speed,
   pull-ups, wiring, ambient conditions, and instrument identifiers;
 - externally serialized bus owner, transfer timeout, locking, recovery policy,
@@ -46,10 +48,12 @@ python -m platformio run -e esp32s3dev
 On Windows, use `.\scripts\pio.cmd run -e <environment>` for PlatformIO
 commands as required by the repository workflow.
 
-Do not proceed as release-candidate evidence if the worktree or runtime
-`version` output is dirty, or if the firmware identity does not match the
-intended commit. A dirty run may be retained only as explicitly non-release
-diagnostic evidence.
+Use a clean checkout and verify that the flashed image matches the intended
+commit. Arduino builds report the Git revision and working-tree status.
+Native ESP-IDF builds can report `unknown` for library Git metadata, and the
+library timestamp defaults to `unknown` without `SOURCE_DATE_EPOCH`. In those
+cases link the clean checkout, build log, image hash and flash log in the
+results. Keep dirty or untraceable runs for diagnostics only.
 
 ## Digital CLI Runs
 
@@ -61,8 +65,9 @@ python tools/run_i2c_hil.py --parser-test
 python tools/run_i2c_hil.py --dry-run --address 0x48 --address 0x49 --suite targeted
 ```
 
-Use a temporary output directory for each board/setup. Adjust address arguments
-to the physical setup, list known-absent addresses explicitly, transfer any
+Live serial runs require the Python `pyserial` package. Use a separate output
+directory for each run. Adjust address arguments to the physical setup,
+list known-absent addresses explicitly, transfer any
 required evidence to approved storage, then remove generated local output.
 
 ```text
@@ -70,32 +75,34 @@ python tools/run_i2c_hil.py --port <PORT> --address 0x48 --address 0x49 --absent
 python tools/run_i2c_hil.py --port <PORT> --address 0x48 --address 0x49 --absent-address 0x4A --absent-address 0x4B --suite exhaustive --benchmark --stop-on-fail --out <EVIDENCE_DIR>
 ```
 
-The contract verdict covers only CLI-observable behavior. An
-`EVIDENCE_REQUIRED` verdict is expected where electrical observation is needed;
-it is not a pass and must be closed with the analog, timing, comparator, or
-fault evidence below. Preserve coarse transport mappings as observed. Do not
-reinterpret a generic read failure as a proven address NACK.
+Check the contract, evidence and final verdicts. The contract covers only
+CLI-observable behavior. `EVIDENCE_REQUIRED` leaves physical verification open
+even when the process exits successfully. Use `--fail-on-evidence-required`
+to make that verdict fail an automated run. Preserve coarse transport mappings
+as observed. A generic read failure cannot establish an address NACK.
 
 Add `--health-after-command` to capture timestamped, cache-only `drv` output
-after every completed command, including failed device operations. These inline
-snapshots retain state, counters and last-error details without I2C, owner polls
+after each framed command except `drv` itself, including failed device
+operations. Snapshots retain state, counters and last-error details without I2C, owner polls
 or result consumption. They add serial overhead but never shorten an existing
 quiet interval. Snapshot failures fail the associated command; lost framing or
 a reset skips the snapshot until the runner's normal synchronization/cleanup.
-Snapshots appear in the raw transcript, not the workload operation counts.
+Snapshots appear in the raw transcript and do not count as workload operations.
+The CLI displays a zero timestamp as `never`. Check the counters too, because
+an event can occur at time zero or without a direct clock hook.
 
 ## Electrical and Analog Procedure
 
-- Keep every analog input within ADS1115 absolute limits; PGA selection does
-  not raise those limits.
+- Keep each analog input between GND and VDD during measurements at every
+  PGA setting (TI SBAS444E §5.3).
 - Exercise all single-ended/differential MUX, PGA, and data-rate combinations
   required by the acceptance matrix. Record the applied DMM value, raw code,
   converted value, error, and predeclared tolerance.
-- Capture conversion-ready behavior at 8, 128, and 860 SPS. Select instrument
-  bandwidth/sample rate before the run; the 860 SPS pulse can be only several
-  microseconds wide.
-- Drive both traditional and window comparator crossings and verify polarity,
-  latch clearing, and queue depths electrically.
+- For profiles using ALERT/RDY, capture conversion-ready behavior at 8, 128
+  and 860 SPS. Choose instrument bandwidth and sample rate for approximately
+  8 µs pulses in continuous mode (TI SBAS444E §7.3.8).
+- For comparator profiles, drive the applicable traditional or window
+  crossings and verify polarity, latch clearing and queue depths electrically.
 - For address straps, record a separate physical setup for each address. Note
   the SDA-strap timing caveat for `0x4A`.
 
@@ -160,26 +167,28 @@ and compact build/flash/monitor outcomes. Retain only small physical references
 needed to support electrical claims. CI builds and Arduino runs do not
 substitute for these physical native-IDF runs.
 
+## Arduino missing-address diagnostic
+
+1. Record a known populated address. Finish any pending operation, then use
+   `own bind <address>` with a verified empty address in `0x48` through `0x4B`.
+   Binding is bus-silent. Check the bound address with `own`. The `addr`
+   command shows `NONE` for the initialized driver until initialization succeeds.
+2. Run `own init` and poll to completion. Record the transport result. After
+   failed initialization, `own read 0` should return `NOT_INITIALIZED` without
+   accessing the bus. Run `own recover` and poll to completion.
+3. Bind the populated address again. Initialize and verify a successful
+   `own read 0`, polling each operation to completion.
+
+For each accepted operation, repeat `own poll 255` until `Done: YES`. The
+driver allows at most three callbacks per poll. Poll promptly within the
+CLI's five-second deadline and continue through any reconciliation after
+timeout. The CLI consumes and prints the terminal result automatically.
+Keep this trace separate from healthy soak counters. A target that never
+initialized remains `UNINIT` and cannot demonstrate a READY-to-OFFLINE
+transition after unplugging.
+
 ## Closeout
 
-A release-facing result should contain only identity, a concise result matrix,
-failures, remaining gaps, and stable physical-evidence references. Remove
-resolved items from the active follow-up list. Never claim unrun hardware
-coverage.
-
-### Bound missing-address recovery diagnostic
-
-`own bind [0x48..0x4B]` changes only the bus-silent owner binding. It validates
-before replacing the current binding and rejects active operations or retained
-terminal results. `own` reports the bound address; `addr` also reports the last
-initialized address. Select a verified empty legal address, then run `own init`,
-`own poll 255`, `own read 0`, `own recover`, and `own poll 255` to retain actual
-initialization/recovery errors. A missing never-initialized target remains
-UNINIT; this is not evidence of a physical READY-to-OFFLINE unplug transition.
-Restore with `own bind 0x48`, `own init`, `own poll 255`, and a validated read.
-Keep this expected-error trace separate from healthy soak counters.
-
-`own poll 255` is capped by the driver's real per-poll callback limit; it does
-not promise completion in one call. Continue polling with advancing time until
-`Done: YES`, within the started operation's deadline, before the dependent
-command. Zero-budget polls may arm post-write waits without touching the bus.
+Record identity, a concise result matrix, failures, remaining gaps and stable
+physical-evidence references. Remove resolved items from the active follow-up
+list. Leave unrun hardware cases explicitly open.
