@@ -1,41 +1,111 @@
 # ADS1115 functional bug audit
 
-2026-12-25 · [`main` at `3a1ac30b6e16`](https://github.com/janhavelka/ADS1115/commit/3a1ac30b6e16f1e7da15e5f98dd524ee9f688c30)
+**Both findings stand at medium severity on the direct compatibility API.**
+Neither reproduction shows a failure in a standalone owner `startRead()` /
+`poll()` / `takeResult()` sequence. A stuck direct conversion can block a
+later owner request on the same instance.
 
-**2 confirmed functional bugs.**
+The [original audit](https://github.com/janhavelka/ADS1115/blob/66c3634b57bbde5a8ffb0364f7b48003a1786f6f/docs/functional-audit-2026-12-25.md)
+covered [`3a1ac30`](https://github.com/janhavelka/ADS1115/commit/3a1ac30b6e16f1e7da15e5f98dd524ee9f688c30)
+on 2026-12-25. The 2026-12-27 review used
+[`c4c5c33`](https://github.com/janhavelka/ADS1115/commit/c4c5c336e878758df6ff881097a4d9fe8916b531).
+The driver, public headers and native tests were unchanged between those commits.
+The [retained branch review](RETAINED_BRANCH_AUDIT.md) covers the 13 older findings.
 
-## Scope and evidence
+## 1. Continuous readiness can be early after a rate increase
 
-Framework-neutral driver lifecycle, tokened initialization, profile application, recovery, cancellation, deadline enforcement, sample provenance, register and compatibility acquisition paths, comparator settings, scaling and health tracking. Reviewed public API contracts, native test cases, CI workflow and checked-in ADS1115 datasheet reference.
+**Keep · Medium.** A caller relying on `readConversionReady()` can read a
+result from before the change. The [API contract](../include/ADS1115/ADS1115.h#L558-L585)
+offers that check for freshness. Calling `readRaw()` or `readLatestRaw()` by
+itself deliberately returns the latest register contents. Owner `startRead()`
+rejects continuous mode with `UNSUPPORTED_OPERATION`.
 
-Compiled the checked-in core as C++11 using g++ with a local injected register backend and monotonic clock. Two focused probes reproduced the readiness errors below. The 8-to-860 SPS transition reported ready after 6 ms despite the old conversion period, and a single-shot read after observing OS idle returned raw 4660 but left readiness false and the next conversion start BUSY. Datasheet section 7.4.2 confirms that the current continuous conversion finishes at its previous settings. Remaining paths were reviewed statically. Full native, SDK and hardware suites were not run.
+### Reproduction and controls
 
-[`src/ADS1115.cpp:188-301`](https://github.com/janhavelka/ADS1115/blob/3a1ac30b6e16f1e7da15e5f98dd524ee9f688c30/src/ADS1115.cpp#L188-L301) · [`src/ADS1115.cpp:380-535`](https://github.com/janhavelka/ADS1115/blob/3a1ac30b6e16f1e7da15e5f98dd524ee9f688c30/src/ADS1115.cpp#L380-L535) · [`src/ADS1115.cpp:537-1019`](https://github.com/janhavelka/ADS1115/blob/3a1ac30b6e16f1e7da15e5f98dd524ee9f688c30/src/ADS1115.cpp#L537-L1019) · [`src/ADS1115.cpp:1441-1799`](https://github.com/janhavelka/ADS1115/blob/3a1ac30b6e16f1e7da15e5f98dd524ee9f688c30/src/ADS1115.cpp#L1441-L1799) · [`src/ADS1115.cpp:2507-2694`](https://github.com/janhavelka/ADS1115/blob/3a1ac30b6e16f1e7da15e5f98dd524ee9f688c30/src/ADS1115.cpp#L2507-L2694) · [`test/test_basic.cpp:5864-5906`](https://github.com/janhavelka/ADS1115/blob/3a1ac30b6e16f1e7da15e5f98dd524ee9f688c30/test/test_basic.cpp#L5864-L5906) · [`.github/workflows/ci.yml:50-81`](https://github.com/janhavelka/ADS1115/blob/3a1ac30b6e16f1e7da15e5f98dd524ee9f688c30/.github/workflows/ci.yml#L50-L81)
+Start each case with an 8 SPS continuous conversion just underway. Change the
+rate, then call `readConversionReady()` 5 ms and 6 ms after the final write.
 
-## 1. Continuous readiness is premature after increasing data rate
+| Successful change | At 5 ms | At 6 ms | Time left on the modeled 8 SPS conversion at the second check |
+| --- | --- | --- | --- |
+| `setDataRate(SPS_860)` | OK, false | OK, true | 134 ms |
+| `writeConfig()` changing only the rate to 860 SPS | OK, false | OK, true | 134 ms |
+| `setDataRate()` to 475 SPS, then 860 SPS 1 ms later | OK, false | OK, true | 133 ms |
+| Raw `writeRegister16(REG_CONFIG, ...)` to 860 SPS | CONFIG_UNKNOWN, false | CONFIG_UNKNOWN, false | 134 ms |
 
-**Medium severity.** The fake bus was still on its 139 ms conversion when the driver reported ready at 6 ms. The risk is a stale sample during a rate increase. This test did not observe a physical ADC.
+The [rate setter](../src/ADS1115.cpp#L1920-L1939) and
+[`writeConfig()`](../src/ADS1115.cpp#L2012-L2046) update the cached rate.
+[Settling](../src/ADS1115.cpp#L2700-L2713) and the
+[readiness check](../src/ADS1115.cpp#L1547-L1596) use two periods at that
+new rate. At 860 SPS each guarded period rounds to 3 ms. Both checks used
+zero I2C transfers. Exclude [raw CONFIG writes](../src/ADS1115.cpp#L2571-L2599)
+from this defect. They already force reconciliation.
 
-[`src/ADS1115.cpp:1920-1939`](https://github.com/janhavelka/ADS1115/blob/3a1ac30b6e16f1e7da15e5f98dd524ee9f688c30/src/ADS1115.cpp#L1920-L1939) · [`src/ADS1115.cpp:2700-2713`](https://github.com/janhavelka/ADS1115/blob/3a1ac30b6e16f1e7da15e5f98dd524ee9f688c30/src/ADS1115.cpp#L2700-L2713) · [`src/ADS1115.cpp:1577-1595`](https://github.com/janhavelka/ADS1115/blob/3a1ac30b6e16f1e7da15e5f98dd524ee9f688c30/src/ADS1115.cpp#L1577-L1595) · [`src/ADS1115.cpp:2344-2347`](https://github.com/janhavelka/ADS1115/blob/3a1ac30b6e16f1e7da15e5f98dd524ee9f688c30/src/ADS1115.cpp#L2344-L2347) · [`docs/reference/pdf-extracted-md/ADS111x_datasheet_revE.md:1127-1130`](https://github.com/janhavelka/ADS1115/blob/3a1ac30b6e16f1e7da15e5f98dd524ee9f688c30/docs/reference/pdf-extracted-md/ADS111x_datasheet_revE.md#L1127-L1130) · [`include/ADS1115/ADS1115.h:558-565`](https://github.com/janhavelka/ADS1115/blob/3a1ac30b6e16f1e7da15e5f98dd524ee9f688c30/include/ADS1115/ADS1115.h#L558-L565)
+TI SBAS444E §7.4.2.2 says the current conversion finishes under the old
+settings. Section 5.5 allows a 10% slower data rate, giving an 8 SPS period
+of up to about 138.9 ms. The [driver](../src/ADS1115.cpp#L194-L204) adds
+1 ms. The [fake](../test/test_basic.cpp#L99-L103) rounds that up to
+**140 ms**. Even the nominal 125 ms period
+exceeds 6 ms. The conversion register holds the last completed result (§8.1.2).
+The host test establishes premature readiness. It cannot measure a physical
+sample or establish how often a caller would get stale data.
 
-**Reproduction** Initialize continuous conversion at 8 SPS and call setDataRate(SPS_860) just after an old conversion starts. Advance the clock by 6 ms and call readConversionReady() before reading the conversion register.
+**Fix and regression criterion.** Preserve a bound on the remaining old
+conversion across successive typed changes. Allow a full conversion at the
+final settings before reporting fresh data. Verify the setter, `writeConfig()`
+and rapid sequence separately. Confirm readiness remains blocked after a
+successful raw CONFIG write until reconciliation.
 
-**Observed behavior** The driver reports a fresh sample after two rounded 860 SPS periods. The device may still be completing an 8 SPS conversion for up to about 139 ms before starting the first conversion at the new setting, so a caller can read an old sample while believing the new configuration has settled.
+## 2. A single-shot bypass read can block the next start
 
-**Recommended fix** Retain the prior in-flight conversion bound when committing a continuous configuration change. Require a conservative old-conversion remainder plus one new conversion period, including repeated mutations and raw CONFIG writes.
+**Keep · Medium.** The original claim of permanent busy was too broad.
+The stall persists under direct readiness polling alone. It occurs when
+the caller establishes readiness independently, as allowed by the
+[`readLatestRaw()` contract](../include/ADS1115/ADS1115.h#L596-L602).
 
-**Regression test** Model a continuous 8 SPS conversion underway during a successful switch to 860 SPS. Verify readiness stays false through the old period and becomes true only after a new-period completion. Repeat via writeConfig() and rapid successive rate changes.
+### Reproduction and controls
 
-## 2. Single-shot latest read can block subsequent direct starts
+1. Set `Config::nowMs`, select single-shot mode at 128 SPS and call
+   `startConversion()`. Advance by the guarded interval of 10 ms.
+2. Check `OS=1` with `readConfig()` (TI SBAS444E §7.4.2.1 and Table 8-3).
+   Call `readLatestRaw()` directly. It returned the seeded value `0x1234`.
+3. Advance by 1 second three times. At each step `readConversionReady()`
+   returned OK with `ready=false` and `startConversion()` returned `BUSY`.
+   These calls made no bus transfers. A subsequent owner `startRead()` on
+   the same instance also returned `BUSY`.
 
-**Medium severity.** The direct single-shot path can stall after an externally verified read. The driver can recover through `service()` or `tick()`, which rearms the timer for the next readiness check.
+[`readConfig()`](../src/ADS1115.cpp#L1974-L1982) only reads the register.
+A [successful bypass read](../src/ADS1115.cpp#L1650-L1677) clears
+`_conversionStartMsValid` while leaving `_conversionStarted` set.
+[Direct readiness](../src/ADS1115.cpp#L1560-L1576) rearms an invalid timer
+only in continuous mode. Both [direct](../src/ADS1115.cpp#L1441-L1453) and
+[owner](../src/ADS1115.cpp#L482-L505) starts still see an active conversion.
 
-[`include/ADS1115/ADS1115.h:596-602`](https://github.com/janhavelka/ADS1115/blob/3a1ac30b6e16f1e7da15e5f98dd524ee9f688c30/include/ADS1115/ADS1115.h#L596-L602) · [`src/ADS1115.cpp:1560-1575`](https://github.com/janhavelka/ADS1115/blob/3a1ac30b6e16f1e7da15e5f98dd524ee9f688c30/src/ADS1115.cpp#L1560-L1575) · [`src/ADS1115.cpp:1650-1677`](https://github.com/janhavelka/ADS1115/blob/3a1ac30b6e16f1e7da15e5f98dd524ee9f688c30/src/ADS1115.cpp#L1650-L1677) · [`src/ADS1115.cpp:1441-1453`](https://github.com/janhavelka/ADS1115/blob/3a1ac30b6e16f1e7da15e5f98dd524ee9f688c30/src/ADS1115.cpp#L1441-L1453) · [`src/ADS1115.cpp:2405-2409`](https://github.com/janhavelka/ADS1115/blob/3a1ac30b6e16f1e7da15e5f98dd524ee9f688c30/src/ADS1115.cpp#L2405-L2409)
+| Control | Observed outcome |
+| --- | --- |
+| Obtain `ready=true` through `readConversionReady()` before the bypass read | The next direct start returned `IN_PROGRESS`. |
+| Inject a timeout on the bypass read | The error propagated. Normal readiness polling and restart still worked. |
+| After the stall, call [`service(nowMs)`](../src/ADS1115.cpp#L1200-L1225) once | It rearmed the timer. An immediate start still returned `BUSY`. |
+| After rearming, wait 10 ms and call either `service()` or `readConversionReady()` | One CONFIG read established idle. The next direct start returned `IN_PROGRESS`. |
 
-**Reproduction** Using Config::nowMs, start a direct single-shot conversion, wait its conversion interval, independently verify OS idle with readConfig(), then use the documented readLatestRaw() bypass. Advance the clock and call readConversionReady() or startConversion() again.
+**Fix and regression criterion.** Preserve the active single-shot timer
+across a bypass read so the next due readiness check can verify OS and release
+the active state without `service()`. A conversion-register read alone cannot
+prove idle. Also test that a premature bypass cannot authorize an overlapping
+start while OS remains busy.
 
-**Observed behavior** The raw value is returned and `_conversionStartMsValid` is cleared while `_conversionStarted` remains true. Direct readiness polling cannot rearm the timestamp, so a new direct start reports `BUSY`. In the host retest, one `service()` call rearmed the timer and another after a full conversion interval allowed the next start.
+## Verification limits
 
-**Recommended fix** Maintain a valid in-flight timestamp until the driver explicitly verifies hardware idle, or reconcile and clear the single-shot activity latch when consuming an externally established ready sample. Ensure readiness polling can recover the latch without a separate service call.
+The Windows native suite passed all 218 cases with
+`.\scripts\pio.cmd test -e native`. Separate temporary C++11 probes used
+[`FakeBus`](../test/test_basic.cpp#L19-L147) with `modelConversionState=true`,
+`makeConfig(bus)`, a seeded conversion register and a controlled clock.
+The fake models completion times and OS state. It does not generate ADC codes.
+These probes are separate from the registered suite. The existing
+[continuous test](../test/test_basic.cpp#L1862-L1887) keeps the rate fixed
+and the [direct error tests](../test/test_basic.cpp#L5864-L5906) exercise
+failed or mismatched CONFIG reads.
 
-**Regression test** With a clock callback and fake device reporting OS idle, start a conversion, read CONFIG to establish readiness, call readLatestRaw(), and verify the next acquisition can proceed through the regular direct API without tick(), rebind or recovery.
+The [checked-in datasheet](reference/ADS111x_datasheet_revE.pdf) and
+[TI's ADS1115 datasheet](https://www.ti.com/lit/ds/symlink/ads1115.pdf)
+both identify SBAS444E, revised December 2024. No board measurements or
+firmware builds were used in this review.

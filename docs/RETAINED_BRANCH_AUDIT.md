@@ -1,10 +1,9 @@
 # Retained branch review
 
-Reviewed on 2026-10-23 against `main` at
-`381236ebfed813cd7a9aca34520ce031d8a0ff6b`, after fetching `origin` and confirming
-that `main == origin/main` and the worktree was clean. This is the newest active
-branch; the findings describe that source snapshot, before this documentation
-commit. No old branch was merged, changed, or deleted.
+The branch inventory records the 2026-10-23 review of `main` at
+`381236ebfed813cd7a9aca34520ce031d8a0ff6b`. The [individual findings](#historical-findings-reconciled-with-current-source)
+were rechecked on 2026-12-27. Both reviews used a clean, synchronized
+`main` as their baseline. No retained branch was merged, changed or deleted.
 
 ## Decision
 
@@ -45,30 +44,54 @@ which establishes a unique patch, not a missing implementation.
 
 ## Historical findings reconciled with current source
 
-IDs below refer to `docs/ADS1115_INDUSTRY_STANDARD_EXPLORATION.md` at the exact
-exploration SHA above. Paths and line numbers in the evidence column refer to
-the reviewed main snapshot; symbols/test names remain useful after line drift.
+**2026-12-27 recheck at [`c4c5c33`](https://github.com/janhavelka/ADS1115/commit/c4c5c336e878758df6ff881097a4d9fe8916b531).**
+None of the 13 [original findings](https://github.com/janhavelka/ADS1115/blob/d6f163534d59ad8bdd4b597bfd7f64a93615ac94/docs/ADS1115_INDUSTRY_STANDARD_EXPLORATION.md)
+establishes an open driver defect at this revision. H2 and M5 still need
+physical evidence for product claims. The [two current readiness defects](functional-audit-2026-12-25.md)
+are separate findings. The five retained tips and their ancestry are unchanged.
+The counts above remain specific to the October snapshot.
 
-| Old finding | Current assessment | Evidence on main |
-| --- | --- | --- |
-| H1: failed initialization hides partial writes | Implemented. Initialization keeps uncertain hardware state and original failure; successful verified recovery clears it. | `src/ADS1115.cpp:1106` (`begin`, owner engine); `test/test_basic.cpp:859`, `:915`, `:962`, `:988`, `:1015`, `:1060` cover readback, every write position, and later probe failure. |
-| H2: hardware/readiness overclaim | Claim boundary repaired; broader hardware evidence still open. This is not an unmerged code fix. | `docs/OPEN_ITEMS.md`; hardware plan/result template; README separates software contracts from board validation. |
-| H3: overloaded BUSY and generic readback errors | Implemented and partly superseded. Explicit unsupported/readback/dirty/job errors exist; passive health now permits owner-authorized I/O, so reinstating the old proposed blanket OFFLINE gate would conflict with the current owner contract. | `include/ADS1115/Status.h:28`; `src/ADS1115.cpp:884`; tests `test_status_taxonomy_additions_are_append_only`, `test_passive_offline_diagnostic_allows_due_conversion_service`, `test_owner_safe_health_is_passive_and_recovery_transport_is_not_offline_gated`. |
-| H4: raw writes silently desynchronize cache | Implemented. Raw writes mark uncertainty; typed sampling is gated until verified resynchronization. Definite address NACK has a narrower no-effect contract. | `src/ADS1115.cpp:2571` (`writeRegister16`); `test/test_basic.cpp:3785`, `:3809`, `:3826`, `:3921`, `:5348`, `:6243`. |
-| M1: bool readiness hides errors | Implemented without removing compatibility API. `conversionReady(bool&)` and `readConversionReady(bool&)` return Status; bool-only wrapper remains a documented convenience. | `include/ADS1115/ADS1115.h:551`, `:556`; `test/test_basic.cpp:1684`. |
-| M2: tick loses immediate I/O error | Implemented. Status-returning `service(nowMs)` exists; owner `poll()` is the production path. | `include/ADS1115/ADS1115.h:401`; `test/test_basic.cpp:1705`, `:2546`. |
-| M3: optional clock underspecified | Implemented. Direct calls, explicit owner/service time, missing clock, and blocking-clock requirements have distinct documented contracts. | `include/ADS1115/Config.h:275`; `test/test_basic.cpp:1746`, `:1778`, `:4165`; README timing/compatibility tables. |
-| M4: blocking readiness floods transport | Implemented through owner deadlines, timeout partitioning, conversion-rate rechecks, and stalled-clock reconciliation. | `src/ADS1115.cpp:1702`; tests `test_read_blocking_success_uses_cooperative_yield_cadence`, `test_owner_safe_multi_callback_poll_partitions_remaining_deadline_budget`, `test_owner_ready_poll_retry_is_data_rate_bounded`, `test_read_blocking_stalled_clock_enters_bus_silent_reconciliation`. |
-| M5: IDF NACK mapping | Resolved as an explicit backend limitation. Unknown combined-transfer phase is deliberately not invented as address/data NACK; native error detail survives. Electrical cases remain qualification work. | `examples/esp_idf/basic/main/main.cpp:225`; `docs/IDF_PORT.md:108` error mapping table. |
-| M6: native edge coverage | Relevant tests implemented, not merely renamed. | `test/test_basic.cpp:621`, `:639`, `:730` validation; `:881`, `:898` readback; `:3063`, `:3118` signed/scaling boundaries; `:3202` and later setter/dirty tests; `:6276` all legal addresses. |
-| L1: framework-specific core commentary | Superseded by framework-neutral owner contracts; no FreeRTOS runtime dependency in core. | Current core and `tools/check_core_timing_guard.py`. |
-| L2: differential wording | Clarified: two differential or four single-ended measurements; all eight MUX encodings, including four differential selections. | `README.md:56`; do not describe the multiplexed ADC as simultaneous sampling. |
-| L3: narrow static guard | Implemented. Guard includes delay, framework headers/types, allocation and logging patterns. This remains a lexical guard, not whole-program proof. | `tools/check_core_timing_guard.py:12` and subsequent pattern sets. |
+### High severity in the original report
 
-The old prompts' proposed implementation branch and historical test totals are
-not current work orders or current verification results. The current native IDF
-example and `.github/workflows/ci.yml` also already provide real IDF builds for
-both ESP32-S2 and ESP32-S3.
+| ID and claim | Verdict and evidence |
+| --- | --- |
+| H1 · Failed `begin()` hides partial writes | **Fixed.** The [apply steps](../src/ADS1115.cpp#L635-L758) retain the original failure and mark possibly changed hardware dirty. [Initialization tests](../test/test_basic.cpp#L859-L1081) cover failed writes 2 and 3, readback failures and a later failed probe. The registered first-write [address NACK](../test/test_basic.cpp#L2850) and [ambiguous failure](../test/test_basic.cpp#L2925) tests exercise profile apply. See the separate `begin()` checks below. |
+| H2 · Release claims exceed hardware evidence | **Claim corrected. Qualification open.** The [1.0 entry](../CHANGELOG.md#100---2026-04-05) now qualifies readiness. The [ESP32-S2 record](../CHANGELOG.md#201---2026-08-05) covers CLI-observable digital behavior at `559933a` only. It cannot establish current board, analog or workload performance. Keep the gaps in [OPEN_ITEMS.md](OPEN_ITEMS.md). |
+| H3 · `BUSY` and generic readback errors obscure causes | **Resolved under the current contract.** [Unsupported modes](../src/ADS1115.cpp#L1441-L1453) and [readback mismatches](../src/ADS1115.cpp#L2738-L2758) have distinct errors. `BUSY` still covers active work and an unconsumed result. [Blocking reads](../src/ADS1115.cpp#L1712-L1731) no longer adopt a busy conversion. The proposed blanket OFFLINE rejection conflicts with [passive health](../test/test_basic.cpp#L5434-L5467). |
+| H4 · Raw register writes silently invalidate the cache | **Fixed.** [Successful raw writes](../src/ADS1115.cpp#L2571-L2599) mark hardware dirty. Raw CONFIG also requires conversion reconciliation. [Owner reads](../src/ADS1115.cpp#L492-L504) and [scaled reads](../src/ADS1115.cpp#L1680-L1695) require verified state. Immediate register diagnostics remain available. A [definite address NACK](../test/test_basic.cpp#L6243-L6257) leaves clean state intact. |
+
+### Medium severity in the original report
+
+| ID and claim | Verdict and evidence |
+| --- | --- |
+| M1 · Boolean readiness hides errors | **True for the deprecated overload only.** The [original API](https://github.com/janhavelka/ADS1115/blob/d6f163534d59ad8bdd4b597bfd7f64a93615ac94/include/ADS1115/ADS1115.h#L162-L175) already exposed `readConversionReady(bool&)`. Today both [status-returning forms](../include/ADS1115/ADS1115.h#L545-L577) preserve transport failures. The [tests](../test/test_basic.cpp#L1639-L1703) distinguish them from the lossy wrapper. |
+| M2 · `tick()` discards I2C status | **Documented compatibility limit.** [`tick()`](../src/ADS1115.cpp#L1200-L1225) discards the return value. [Tracked transport failures](../test/test_basic.cpp#L1705-L1744) still reach health counters and the last error. Use `service(nowMs)` for immediate status or owner `poll()` for production work. |
+| M3 · Optional clock affects more than blocking reads | **Core contract clarified.** [Without a clock hook](../include/ADS1115/Config.h#L270-L281), direct readiness needs advancing service or tick times. Direct transport timestamps are zero and the [settings snapshot](../src/ADS1115.cpp#L1395-L1396) flags the missing hook. The [Arduino](../examples/01_basic_bringup_cli/main.cpp#L213-L232) and [IDF](../examples/esp_idf/basic/main/main.cpp#L485-L498) health displays still label zero as “never”, so a real event at time zero is ambiguous. |
+| M4 · Blocking reads flood the bus | **Partly overstated, polling fixed.** The [old retry loop](https://github.com/janhavelka/ADS1115/blob/d6f163534d59ad8bdd4b597bfd7f64a93615ac94/src/ADS1115.cpp#L474-L594) could repeat CONFIG checks while OS was busy. The first successful data read ended the loop. [Current blocking reads](../src/ADS1115.cpp#L1702-L1776) use one-transfer polls, a stalled-clock guard and [rate-limited OS retries](../src/ADS1115.cpp#L854-L896). The adapter must honor its timeout. |
+| M5 · ESP-IDF example lacks NACK phase detail | **Backend limitation.** The [transfer callbacks](../examples/esp_idf/basic/main/Ads1115IdfI2cTransport.cpp#L109-L139) use [`mapEspError()`](../examples/esp_idf/basic/main/Ads1115IdfI2cTransport.cpp#L15-L31). The mapper keeps the native error in `detail`. The separate address probe cannot identify the failed phase of a combined transfer. [Mapping limits](IDF_PORT.md#esp-idf-error-mapping-limits) are explicit. Electrical fault tests remain open. |
+| M6 · Native edge cases lack coverage | **Coverage added.** Registered tests exercise [invalid inputs](../test/test_basic.cpp#L621-L755), [initialization faults](../test/test_basic.cpp#L859-L1081), [transport errors](../test/test_basic.cpp#L1475-L1541), [signed thresholds and scaling](../test/test_basic.cpp#L3063-L3149), [configuration rollback](../test/test_basic.cpp#L3165-L3212) and [comparator rollback](../test/test_basic.cpp#L3331-L3370). H1 distinguishes direct and shared first-write tests. |
+
+### Low severity in the original report
+
+| ID and claim | Verdict and evidence |
+| --- | --- |
+| L1 · FreeRTOS-specific core comment | **Editorial, removed.** The old comment introduced no runtime dependency. [Cooperative yield](../src/ADS1115.cpp#L2795-L2799) delegates to an optional application callback. |
+| L2 · Differential measurement wording | **Clarification only. Reject the proposed “simultaneous” wording.** [TI SBAS444E](reference/ADS111x_datasheet_revE.pdf) §7.3.1 describes two differential signals. Table 8-3 lists four selectable differential pairs, three sharing AIN3. One pair is selected per conversion. The [README](../README.md#features) distinguishes the two counts. |
+| L3 · Static guard misses framework and allocation patterns | **Tooling gap addressed.** The [guard](../tools/check_core_timing_guard.py#L9-L54) checks delay calls, framework headers and types, allocation and logging patterns. [Source scanning](../tools/check_core_timing_guard.py#L79-L107) is lexical and cannot prove the absence of all indirect dependencies. |
+
+### What the recheck covered
+
+The native suite passed all 218 registered tests. Separate temporary C++11
+probes injected an ambiguous timeout after applying each of the three
+`begin()` writes in turn and a definite address NACK before each write.
+Every case preserved the injected code and detail. All three timeouts left
+dirty state. Only the first-write address NACK preserved clean state because
+no earlier write had succeeded. These six cases used the native fake
+and are outside the registered count.
+
+The original branch prompts and test totals describe an earlier implementation.
+The current [CI workflow](../.github/workflows/ci.yml) builds the native IDF
+example for both ESP32-S2 and ESP32-S3. Board qualification remains separate.
 
 ## Work still needed
 
@@ -108,11 +131,12 @@ git merge-base --is-ancestor origin/feature/idf-port 381236ebfed813cd7a9aca34520
 4. Retire obsolete branch names only as a separate explicit maintenance action.
    No merge or cherry-pick is needed to recover functionality identified here.
 
-## Verification and future CI
+## October verification and future CI
 
-Actually run for this review: ancestry/count/cherry/stat inspection; semantic
-source, test, documentation and workflow review; the three commands below all
-passed. No native/firmware build, physical test, or remote CI run is claimed.
+The October review checked ancestry, commit counts, patch uniqueness and
+changed files, then compared the source, tests, documentation and workflow.
+The commands below passed. That review did not run native tests, build
+firmware, test hardware or dispatch remote CI.
 
 ```powershell
 python tools/check_core_timing_guard.py

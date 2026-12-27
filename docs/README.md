@@ -9,6 +9,7 @@ the datasheet reference corpus belong here.
 | --- | --- |
 | [`../README.md`](../README.md) | User guide, owner-safe API contract, examples, and reproducible checks. |
 | [`OPEN_ITEMS.md`](OPEN_ITEMS.md) | Outstanding hardware and integration evidence only. |
+| [`functional-audit-2026-12-25.md`](https://github.com/janhavelka/ADS1115/blob/main/docs/functional-audit-2026-12-25.md) | Two confirmed readiness defects, affected calls and reproduction steps. |
 | [`RETAINED_BRANCH_AUDIT.md`](https://github.com/janhavelka/ADS1115/blob/main/docs/RETAINED_BRANCH_AUDIT.md) | Retained branch inventory, semantic comparison, and retain/retire workflow. |
 | [`IDF_PORT.md`](IDF_PORT.md) | ESP-IDF adapter ownership, timeout, and error-mapping contract. |
 | [`ADS1115_HARDWARE_VALIDATION_PLAN.md`](ADS1115_HARDWARE_VALIDATION_PLAN.md) | Procedure for physical validation, including the evidence-retention rule. |
