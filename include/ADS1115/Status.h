@@ -17,8 +17,8 @@ enum class Err : uint8_t {
   DEVICE_NOT_FOUND,          ///< Device did not acknowledge a probe/read when absence is definite
   CONVERSION_NOT_READY,      ///< Conversion not yet complete
   MEASUREMENT_NOT_READY = CONVERSION_NOT_READY, ///< Alias for cross-library uniformity
-  BUSY,                      ///< Device is busy with conversion
-  IN_PROGRESS,               ///< Operation accepted; complete it through the matching poll API
+  BUSY,                      ///< Active work, possible conversion activity or a pending result blocks the request
+  IN_PROGRESS,               ///< Work accepted. Poll the operation or check direct conversion readiness.
   I2C_NACK_ADDR,             ///< I2C address phase was not acknowledged
   I2C_NACK_DATA,             ///< I2C data phase was not acknowledged
   I2C_TIMEOUT,               ///< I2C transaction timed out

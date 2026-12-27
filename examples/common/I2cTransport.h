@@ -227,14 +227,12 @@ inline bool initWire(int sda, int scl, uint32_t freq = 400000,
   delayMicroseconds(5);
   if (digitalRead(sda) == LOW || digitalRead(scl) == LOW) return false;
 
-#endif
-
-#if defined(ARDUINO_ARCH_ESP32)
   // Set the desired clock during initialization. Arduino-ESP32 3.3.11's
   // separate setClock() reports failure before any device handle exists.
   if (!Wire.begin(sda, scl, freq)) {
     return false;
   }
+  Wire.setTimeOut(timeoutMs);
 #else
   if (!Wire.begin(sda, scl)) {
     return false;
@@ -242,10 +240,6 @@ inline bool initWire(int sda, int scl, uint32_t freq = 400000,
   if (!Wire.setClock(freq)) {
     return false;
   }
-#endif
-#if defined(ARDUINO_ARCH_ESP32)
-  Wire.setTimeOut(timeoutMs);
-#else
   (void)timeoutMs;
 #endif
   return true;

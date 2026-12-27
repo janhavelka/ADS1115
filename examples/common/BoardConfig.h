@@ -5,8 +5,8 @@
  * These are convenience defaults for reference designs only.
  * NOT part of the library API. Override for your hardware.
  *
- * @warning The library itself is board-agnostic. All pins are passed via Config.
- *          These defaults are provided for examples only.
+ * The application configures SDA and SCL. Only the optional ALERT/RDY
+ * input and its read callback are passed to the diagnostic driver.
  */
 
 #pragma once
@@ -23,8 +23,7 @@ namespace board {
 // EXAMPLE DEFAULTS - ESP32-S2 / ESP32-S3 REFERENCE HARDWARE
 // ====================================================================
 // These values are NOT library defaults. They are example-only values.
-// Override them for your board by creating your own BoardConfig.h or
-// passing explicit values to Config structs in your application.
+// Choose pins and bus settings for your board before initializing Wire.
 // ====================================================================
 
 /// @brief I2C SDA pin (data line). Example default for ESP32-S2/S3.

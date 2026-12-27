@@ -41,15 +41,7 @@ ADS1115::OperationToken activeToken;
 uint32_t nextSampleAtMs = 0;
 uint8_t recoveryAttempts = 0;
 
-enum class AppState : uint8_t {
-  INITIALIZING,
-  IDLE,
-  READING,
-  RECOVERING,
-  FAILED
-};
-
-AppState appState = AppState::FAILED;
+bool failed = false;
 
 ADS1115::Status mapWireStatus(uint8_t result) {
   switch (result) {
@@ -143,7 +135,6 @@ ADS1115::Status ownerWriteRead(uint8_t address, const uint8_t* tx,
                                   "Invalid write-read request");
   }
 
-  const uint32_t callbackStartedAtMs = millis();
   SharedBusOwner& owner = *static_cast<SharedBusOwner*>(user);
   uint32_t remainingMs = 0;
   ADS1115::Status status = lockBus(owner, timeoutMs, remainingMs);
@@ -158,18 +149,12 @@ ADS1115::Status ownerWriteRead(uint8_t address, const uint8_t* tx,
     return ADS1115::Status::Error(ADS1115::Err::I2C_ERROR,
                                   "Incomplete Wire pointer write");
   }
+  // ESP32 Wire stages the pointer and holds its lock until requestFrom()
+  // runs the combined transfer. Use the budget left by lockBus() for both.
   status = mapWireStatus(owner.wire->endTransmission(false));
   if (!status.ok()) {
     return status;
   }
-
-  const uint32_t elapsedMs = millis() - callbackStartedAtMs;
-  if (elapsedMs >= timeoutMs) {
-    return ADS1115::Status::Error(ADS1115::Err::I2C_TIMEOUT,
-                                  "Write-read deadline exhausted");
-  }
-  remainingMs = timeoutMs - elapsedMs;
-  owner.wire->setTimeOut(remainingMs);
 
   const size_t count = owner.wire->requestFrom(
       address, static_cast<uint8_t>(rxLength));
@@ -188,7 +173,7 @@ void fail(const ADS1115::Status& status) {
   Serial.printf("ADS1115 error code=%u detail=%ld: %s\n",
                 static_cast<unsigned>(status.code),
                 static_cast<long>(status.detail), status.msg);
-  appState = AppState::FAILED;
+  failed = true;
 }
 
 void startRecovery(uint32_t nowMs, const ADS1115::Status& cause) {
@@ -207,9 +192,7 @@ void startRecovery(uint32_t nowMs, const ADS1115::Status& cause) {
       nowMs, nowMs + PROFILE_DEADLINE_MS, activeToken);
   if (!status.inProgress()) {
     fail(status);
-    return;
   }
-  appState = AppState::RECOVERING;
 }
 
 void startInitialization(uint32_t nowMs) {
@@ -217,9 +200,7 @@ void startInitialization(uint32_t nowMs) {
       nowMs, nowMs + PROFILE_DEADLINE_MS, activeToken);
   if (!status.inProgress()) {
     fail(status);
-    return;
   }
-  appState = AppState::INITIALIZING;
 }
 
 void startSample(uint32_t nowMs) {
@@ -238,9 +219,7 @@ void startSample(uint32_t nowMs) {
       request, nowMs, nowMs + durationMs, activeToken);
   if (!status.inProgress()) {
     startRecovery(nowMs, status);
-    return;
   }
-  appState = AppState::READING;
 }
 
 void consumeTerminalResult(uint32_t nowMs) {
@@ -259,7 +238,6 @@ void consumeTerminalResult(uint32_t nowMs) {
   if (result.kind == ADS1115::OperationKind::INITIALIZE ||
       result.kind == ADS1115::OperationKind::RECOVER) {
     recoveryAttempts = 0;
-    appState = AppState::IDLE;
     nextSampleAtMs = nowMs;
     return;
   }
@@ -271,7 +249,6 @@ void consumeTerminalResult(uint32_t nowMs) {
                   static_cast<unsigned long>(result.sample.configGeneration),
                   static_cast<unsigned long>(result.sample.sequence));
     recoveryAttempts = 0;
-    appState = AppState::IDLE;
     nextSampleAtMs = nowMs + SAMPLE_INTERVAL_MS;
     return;
   }
@@ -284,14 +261,10 @@ void consumeTerminalResult(uint32_t nowMs) {
 
 void setup() {
   Serial.begin(115200);
-  if (!Wire.begin(I2C_SDA, I2C_SCL)) {
+  // Configure the clock before the first device handle exists.
+  if (!Wire.begin(I2C_SDA, I2C_SCL, I2C_CLOCK_HZ)) {
     fail(ADS1115::Status::Error(ADS1115::Err::I2C_BUS,
                                 "Wire initialization failed"));
-    return;
-  }
-  if (!Wire.setClock(I2C_CLOCK_HZ)) {
-    fail(ADS1115::Status::Error(ADS1115::Err::INVALID_CONFIG,
-                                "Wire clock configuration failed"));
     return;
   }
 
@@ -320,7 +293,7 @@ void setup() {
 
 void loop() {
   const uint32_t nowMs = millis();
-  if (appState == AppState::FAILED) {
+  if (failed) {
     return;
   }
 
@@ -332,8 +305,7 @@ void loop() {
     return;
   }
 
-  if (appState == AppState::IDLE &&
-      static_cast<int32_t>(nowMs - nextSampleAtMs) >= 0) {
+  if (static_cast<int32_t>(nowMs - nextSampleAtMs) >= 0) {
     startSample(nowMs);
   }
 }

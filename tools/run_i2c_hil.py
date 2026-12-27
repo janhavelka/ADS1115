@@ -268,7 +268,7 @@ def status_token(text: str) -> str | None:
     return match.group(1) if match else None
 
 
-def output_has_failure(spec: CommandSpec, text: str) -> str | None:
+def output_has_failure(text: str) -> str | None:
     plain = strip_ansi(text)
     for marker in REBOOT_MARKERS:
         if marker in plain:
@@ -519,7 +519,7 @@ def validate_output(spec: CommandSpec, text: str) -> str | None:
 def classify_output(spec: CommandSpec, text: str, *, timed_out: bool = False) -> tuple[str, str]:
     if timed_out:
         return RESULT_FAIL, "serial prompt was not observed before timeout"
-    failure = output_has_failure(spec, text)
+    failure = output_has_failure(text)
     if spec.expected_failure:
         validation = validate_output(spec, text)
         if validation is not None:
@@ -1279,7 +1279,7 @@ def parser_self_test() -> None:
     short_write_log: list[str] = []
     short_write_row = run_one_step(
         short_command_serial, CommandSpec("SHORT-WRITE", "Test", "read", "sample"),
-        idle_s=0.001, default_timeout_s=0.001, command_delay_s=0,
+        default_timeout_s=0.001, command_delay_s=0,
         write_log=short_write_log.append, health_after_command=True,
     )
     if (short_write_row.result != RESULT_FAIL or short_command_serial.writes != 1
@@ -1398,7 +1398,7 @@ def parser_self_test() -> None:
         row = run_one_step(
             serial, CommandSpec("HEALTH-TEST", "Test", "read", "Read sample",
                                 ("Raw:",), timeout_s=0.001),
-            idle_s=0.001, default_timeout_s=0.001, command_delay_s=0,
+            default_timeout_s=0.001, command_delay_s=0,
             write_log=captured.append, health_after_command=True,
         )
         if row.result != expected or serial.commands != commands:
@@ -1432,27 +1432,19 @@ def read_available(ser: object, idle_s: float, timeout_s: float) -> str:
     return b"".join(chunks).decode("utf-8", errors="replace")
 
 
-def read_command_response(ser: object, idle_s: float, timeout_s: float) -> tuple[str, bool]:
+def read_command_response(ser: object, timeout_s: float) -> tuple[str, bool]:
     chunks: list[bytes] = []
     start = time.monotonic()
-    last_data = start
     while True:
         waiting = int(getattr(ser, "in_waiting", 0))
         if waiting > 0:
             chunks.append(ser.read(waiting))
-            last_data = time.monotonic()
             text = b"".join(chunks).decode("utf-8", errors="replace")
             if has_prompt(text):
                 return text, False
-        now = time.monotonic()
-        if (now - start) >= timeout_s:
-            break
-        if chunks and (now - last_data) >= idle_s and has_prompt(
-            b"".join(chunks).decode("utf-8", errors="replace")
-        ):
-            return b"".join(chunks).decode("utf-8", errors="replace"), False
+        if time.monotonic() - start >= timeout_s:
+            return b"".join(chunks).decode("utf-8", errors="replace"), True
         time.sleep(0.03)
-    return b"".join(chunks).decode("utf-8", errors="replace"), True
 
 
 def synchronize_cli(ser: object, timeout_s: float) -> tuple[str, bool]:
@@ -1513,7 +1505,6 @@ def run_one_step(
     ser: object,
     spec: CommandSpec,
     *,
-    idle_s: float,
     default_timeout_s: float,
     command_delay_s: float,
     write_log,
@@ -1531,7 +1522,6 @@ def run_one_step(
             time.sleep(command_delay_s)
         response, timed_out = read_command_response(
             ser,
-            idle_s,
             max(default_timeout_s, spec.timeout_s, command_timeout_s(spec.command, default_timeout_s)),
         )
     except Exception as exc:
@@ -1580,7 +1570,6 @@ def run_one_step(
                     "Capture cached health without advancing the driver",
                     ("=== Driver Health ===",), ("health_snapshot",),
                 ),
-                idle_s=idle_s,
                 default_timeout_s=default_timeout_s,
                 command_delay_s=0.0,
                 write_log=write_log,
@@ -1929,7 +1918,6 @@ def run_soak_epilogue(
             row = run_one_step(
                 ser,
                 spec,
-                idle_s=args.idle_s,
                 default_timeout_s=args.timeout_s,
                 command_delay_s=args.command_delay_s,
                 write_log=write_log,
@@ -2029,7 +2017,6 @@ def run_live(args: argparse.Namespace, specs: list[CommandSpec]) -> tuple[list[S
                         row = run_one_step(
                             ser,
                             spec,
-                            idle_s=args.idle_s,
                             default_timeout_s=args.timeout_s,
                             command_delay_s=args.command_delay_s,
                             write_log=write_log,
@@ -2102,7 +2089,6 @@ def run_soak(ser: object, args: argparse.Namespace, write_log) -> SoakStats:
                 row = run_one_step(
                     ser,
                     spec,
-                    idle_s=args.idle_s,
                     default_timeout_s=args.timeout_s,
                     command_delay_s=args.command_delay_s,
                     write_log=write_log,

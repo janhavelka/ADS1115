@@ -14,8 +14,15 @@ public:
   uint32_t _beginCalls = 0;
   uint32_t _beginFrequency = 0;
   uint32_t _clockCalls = 0;
-  bool begin(int sda = -1, int scl = -1, uint32_t frequency = 0) { (void)sda; (void)scl; ++_beginCalls; _beginFrequency = frequency; return _beginResult; }
-  bool setClock(uint32_t freq) { (void)freq; ++_clockCalls; return _clockResult; }
+  bool begin(int, int, uint32_t frequency = 0) {
+    ++_beginCalls;
+    _beginFrequency = frequency;
+    return true;
+  }
+  bool setClock(uint32_t) {
+    ++_clockCalls;
+    return true;
+  }
   void setTimeOut(uint32_t timeoutMs) { _timeoutMs = timeoutMs; }
   uint32_t getTimeOut() const { return _timeoutMs; }
 
@@ -32,15 +39,10 @@ public:
     _txLen += accepted;
     return accepted;
   }
-  uint8_t endTransmission(bool stop = true) { (void)stop; return _endTransmissionResult; }
+  uint8_t endTransmission(bool = true) { return 0; }
 
-  size_t requestFrom(uint8_t addr, size_t len) {
-    (void)addr;
-    if (_requestFromOverrideEnabled) {
-      _rxLen = _requestFromOverride;
-    } else {
-      _rxLen = len;
-    }
+  size_t requestFrom(uint8_t, size_t len) {
+    _rxLen = len;
     _rxIdx = 0;
     return _rxLen;
   }
@@ -54,28 +56,11 @@ public:
     return -1;
   }
 
-  void _setBeginResult(bool result) { _beginResult = result; }
-  void _clearBeginResult() { _beginResult = true; }
-  void _setClockResult(bool result) { _clockResult = result; }
-  void _clearClockResult() { _clockResult = true; }
-  void _setEndTransmissionResult(uint8_t result) { _endTransmissionResult = result; }
-  void _clearEndTransmissionResult() { _endTransmissionResult = 0; }
-  void _setRequestFromResult(size_t len) {
-    _requestFromOverrideEnabled = true;
-    _requestFromOverride = len;
-  }
-  void _clearRequestFromOverride() { _requestFromOverrideEnabled = false; }
-
 private:
   size_t _txLen = 0;
   size_t _rxLen = 0;
   size_t _rxIdx = 0;
   uint32_t _timeoutMs = 0;
-  bool _beginResult = true;
-  bool _clockResult = true;
-  uint8_t _endTransmissionResult = 0;
-  bool _requestFromOverrideEnabled = false;
-  size_t _requestFromOverride = 0;
 };
 
 extern TwoWire Wire;

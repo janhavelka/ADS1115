@@ -248,7 +248,7 @@ ADS1115::Status beginDriverAtAddress(uint8_t address) {
   }
 
   device.end();
-  if (!ads1115IdfInitI2c(I2C_SDA, I2C_SCL, I2C_FREQ_HZ, I2C_TIMEOUT_MS, address)) {
+  if (!ads1115IdfInitI2c(I2C_SDA, I2C_SCL, I2C_FREQ_HZ, address)) {
     lastAddressSelectionStatus =
         ADS1115::Status::Error(ADS1115::Err::I2C_BUS,
                                "ESP-IDF I2C address reinit failed",
@@ -260,7 +260,6 @@ ADS1115::Status beginDriverAtAddress(uint8_t address) {
   lastAddressSelectionStatus = st;
   if (st.ok()) {
     activeI2cAddress = address;
-    requestedI2cAddress = address;
   }
   return st;
 }
@@ -1479,8 +1478,7 @@ void processCommand(char* cmd) {
 
 bool initDriver() {
   std::printf("=== ADS1115 ESP-IDF Bringup Example ===\n");
-  if (!ads1115IdfInitI2c(I2C_SDA, I2C_SCL, I2C_FREQ_HZ, I2C_TIMEOUT_MS,
-                         DEFAULT_ADS1115_ADDRESS)) {
+  if (!ads1115IdfInitI2c(I2C_SDA, I2C_SCL, I2C_FREQ_HZ, DEFAULT_ADS1115_ADDRESS)) {
     std::printf("Failed to initialize I2C: %s\n",
                 esp_err_to_name(ads1115IdfLastError()));
     return false;

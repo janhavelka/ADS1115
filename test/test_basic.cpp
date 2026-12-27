@@ -172,25 +172,17 @@ Status fakeWrite(uint8_t address, const uint8_t* data, size_t len, uint32_t time
   }
   bus->lastWriteReg = data[0];
   bus->lastWriteValue = (static_cast<uint16_t>(data[1]) << 8) | data[2];
-  if (bus->lastWriteReg < 4) {
-    if (bus->modelConversionState && bus->lastWriteReg == cmd::REG_CONFIG) {
-      applyFakeConfigWrite(*bus, bus->lastWriteValue);
-    } else {
-      bus->reg[bus->lastWriteReg] = bus->lastWriteValue;
-      if (bus->lastWriteReg == cmd::REG_CONFIG &&
-          (bus->lastWriteValue & cmd::MASK_MODE) == cmd::MODE_SINGLE_SHOT &&
-          (bus->lastWriteValue & cmd::MASK_OS) == cmd::OS_BUSY) {
-        bus->reg[cmd::REG_CONFIG] |= cmd::OS_IDLE;
-      }
+  if (bus->modelConversionState && bus->lastWriteReg == cmd::REG_CONFIG) {
+    applyFakeConfigWrite(*bus, bus->lastWriteValue);
+  } else {
+    bus->reg[bus->lastWriteReg] = bus->lastWriteValue;
+    if (bus->lastWriteReg == cmd::REG_CONFIG &&
+        (bus->lastWriteValue & cmd::MASK_MODE) == cmd::MODE_SINGLE_SHOT &&
+        (bus->lastWriteValue & cmd::MASK_OS) == cmd::OS_BUSY) {
+      bus->reg[cmd::REG_CONFIG] |= cmd::OS_IDLE;
     }
   }
-  if (failThisWrite) {
-    return bus->failWriteStatus;
-  }
-  if (!bus->writeStatus.ok()) {
-    return bus->writeStatus;
-  }
-  return bus->writeStatus;
+  return failThisWrite ? bus->failWriteStatus : bus->writeStatus;
 }
 
 Status fakeWriteRead(uint8_t address, const uint8_t* txData, size_t txLen, uint8_t* rxData,
@@ -462,6 +454,7 @@ void test_example_bus_clear_releases_lines_and_bounds_stuck_clock() {
   TEST_ASSERT_TRUE(transport::initWire(8, 9, 400000, 3));
   TEST_ASSERT_GREATER_OR_EQUAL_UINT32(2000U, gMicrosValue);
   TEST_ASSERT_EQUAL_UINT32(400000, Wire._beginFrequency);
+  TEST_ASSERT_EQUAL_UINT32(3U, Wire.getTimeOut());
   TEST_ASSERT_EQUAL_UINT32(0, Wire._clockCalls);
   TEST_ASSERT_EQUAL_UINT32(0, gActiveHighWrites);
   resetStubPins();
@@ -1048,7 +1041,6 @@ void test_successful_begin_clears_prior_failed_begin_dirty_diagnostic() {
   assertDirtyDiagnostic(dev, Err::I2C_BUS, -55);
 
   resetIoCounters(bus);
-  bus.failWriteStatus = Status::Error(Err::I2C_ERROR, "unused write failure", -1);
   st = dev.begin(cfg);
 
   TEST_ASSERT_TRUE(st.ok());
@@ -1118,7 +1110,6 @@ void test_recover_success_clears_dirty_address() {
   TEST_ASSERT_EQUAL_HEX8(0x4B, snap.hardwareConfigDirtyAddress);
 
   resetIoCounters(bus);
-  bus.failWriteStatus = Status::Error(Err::I2C_ERROR, "unused", -1);
   st = dev.recover();
 
   TEST_ASSERT_TRUE(st.ok());

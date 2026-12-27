@@ -3,7 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "ADS1115/Config.h"
+#include "ADS1115/Status.h"
 #include "driver/i2c_master.h"
 #include "esp_err.h"
 
@@ -15,8 +15,7 @@ struct Ads1115IdfI2cTransport {
 };
 
 Ads1115IdfI2cTransport& ads1115IdfTransportContext();
-bool ads1115IdfInitI2c(int sda, int scl, uint32_t freqHz, uint16_t timeoutMs,
-                       uint8_t address);
+bool ads1115IdfInitI2c(int sda, int scl, uint32_t freqHz, uint8_t address);
 void ads1115IdfDeinitI2c();
 esp_err_t ads1115IdfLastError();
 

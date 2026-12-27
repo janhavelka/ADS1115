@@ -54,9 +54,7 @@ Ads1115IdfI2cTransport& ads1115IdfTransportContext() {
   return gTransport;
 }
 
-bool ads1115IdfInitI2c(int sda, int scl, uint32_t freqHz, uint16_t timeoutMs,
-                       uint8_t address) {
-  (void)timeoutMs;
+bool ads1115IdfInitI2c(int sda, int scl, uint32_t freqHz, uint8_t address) {
   ads1115IdfDeinitI2c();
 
   i2c_master_bus_config_t busConfig = {};

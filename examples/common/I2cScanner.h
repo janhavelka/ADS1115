@@ -2,9 +2,8 @@
  * @file I2cScanner.h
  * @brief Simple I2C bus scanner utility for examples.
  *
- * NOT part of the library API. This is an invasive diagnostic tool for
- * examples: it can reset Wire and mutate bus timeout settings. Do not use it as
- * a production shared-bus scanner without adapting ownership and locking.
+ * This example probes addresses and changes the Wire timeout. Adapt bus
+ * ownership and locking before using it on a shared bus.
  */
 
 #pragma once

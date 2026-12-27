@@ -222,8 +222,9 @@ struct SettingsSnapshot {
 /// and is not safe for concurrent calls from multiple tasks. Public APIs can
 /// perform blocking I2C through the injected transport and are not ISR-safe.
 ///
-/// The owner-safe API is bind()/start*()/poll()/takeResult()/unbind(). Start,
-/// cancel, result consumption, and unbind are bus-silent. poll() is the only
+/// Binding, starting a tokened owner operation, cancelling, consuming a
+/// result and unbinding are bus-silent. The direct compatibility method
+/// startConversion() writes CONFIG immediately. poll() is the only
 /// owner-safe method that calls transport callbacks and honors the caller's
 /// transaction budget (clamped to three). Callback timeout caps are partitioned
 /// so their sum cannot exceed the remaining whole-operation time sampled at the
@@ -528,12 +529,13 @@ public:
   /// @{
 
   /// Start one single-shot conversion using the cached mux.
+  /// An admitted call writes CONFIG once.
   /// @return IN_PROGRESS when started; NOT_INITIALIZED before initialization;
   /// UNSUPPORTED_OPERATION in continuous mode; BUSY for an active job/conversion;
   /// or the transport failure with its detail. Ambiguous writes require recovery.
   Status startConversion();
 
-  /// Start one single-shot conversion after applying the requested mux.
+  /// Select the mux and start one single-shot conversion in one CONFIG write.
   /// The cached mux is restored if the CONFIG write fails.
   /// @param mux Input mux to use for this conversion.
   /// @return IN_PROGRESS when started; NOT_INITIALIZED before initialization;
@@ -901,15 +903,14 @@ public:
   bool isAlertRdyPinConfigured() const;
   /// @return true when comparator thresholds are configured for conversion-ready mode.
   bool isConversionReadyModeEnabled() const;
-  /// @return true when legacy conversion readiness can use the ALERT/RDY GPIO
-  ///         callback; owner startRead()/poll() always use CONFIG/OS readiness.
+  /// @return true when the GPIO and comparator are configured for ALERT/RDY.
+  ///         Only direct single-shot readiness samples the pin.
   bool usesAlertRdyPinForConversionReady() const;
 
   /// Program ADS1115 threshold/comparator fields for conversion-ready ALERT/RDY mode.
   /// ALERT/RDY is open-drain and requires a pull-up. Conversion-ready pulses can
   /// be short; continuous-mode pulses are approximately 8 us per the datasheet
-  /// caveat. Use an interrupt-capable input or latching strategy when polling
-  /// cannot guarantee capture.
+  /// caveat. Use external edge capture when individual pulses matter.
   /// Performs a full verified apply: six callbacks normally, or up to eight plus
   /// idle-readiness polls and the conservative 140-ms wait when reconciling active
   /// hardware. Success commits the desired profile with VERIFIED trust.
@@ -989,7 +990,6 @@ private:
   Status _activeHardwareBusyStatus() const;
   void _resetOperationScratch();
   void _loadProfileIntoConfig(const DeviceProfile& profile);
-  DeviceProfile _profileFromConfig() const;
   uint16_t _buildConfigRegisterFor(const DeviceProfile& profile, Mux mux,
                                    Gain gain) const;
   Status _verifyJobReadback(uint8_t reg, uint16_t expected, const char* message,
@@ -1001,7 +1001,6 @@ private:
   static constexpr uint8_t kInvalidDirtyAddress = 0x00;
 
   Config _config;
-  DriverConfig _driverConfig;
   DeviceProfile _desiredProfile;
   DeviceProfile _appliedProfile;
   DeviceProfile _candidateProfile;
@@ -1020,8 +1019,6 @@ private:
   JobState _jobState = JobState::IDLE;
   Status _lastJobStatus = Status::Ok();
   uint16_t _jobConfigRegister = 0;
-  int16_t _jobThresholdLow = 0;
-  int16_t _jobThresholdHigh = 0;
   ChannelRequest _channelRequest{};
   bool _jobStartWriteAttempted = false;
   bool _jobAnyWriteConfirmed = false;

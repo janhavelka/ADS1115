@@ -130,6 +130,29 @@ bool isAlertRdyModeConfigured(const Config& cfg) {
          cfg.compQueue != ComparatorQueue::DISABLE;
 }
 
+DeviceProfile profileFromConfig(const Config& config) {
+  DeviceProfile profile;
+  profile.i2cAddress = config.i2cAddress;
+  profile.defaultMux = config.mux;
+  profile.defaultGain = config.gain;
+  profile.dataRate = config.dataRate;
+  profile.mode = config.mode;
+  profile.comparator.mode = config.compMode;
+  profile.comparator.polarity = config.compPolarity;
+  profile.comparator.latch = config.compLatch;
+  profile.comparator.queue = config.compQueue;
+  profile.comparator.lowThreshold = config.compThresholdLow;
+  profile.comparator.highThreshold = config.compThresholdHigh;
+  if (isAlertRdyModeConfigured(config)) {
+    profile.comparator.use = ComparatorUse::CONVERSION_READY;
+  } else if (config.compQueue == ComparatorQueue::DISABLE) {
+    profile.comparator.use = ComparatorUse::OFF;
+  } else {
+    profile.comparator.use = ComparatorUse::THRESHOLD;
+  }
+  return profile;
+}
+
 bool isAlertRdyPinConfigured(const Config& cfg) {
   return cfg.alertRdyPin >= 0 && cfg.gpioRead != nullptr;
 }
@@ -325,7 +348,6 @@ Status ADS1115::bind(const DriverConfig& driverConfig, const DeviceProfile& prof
   }
 
   unbind();
-  _driverConfig = driverConfig;
   _desiredProfile = profile;
   _candidateProfile = profile;
   _config.i2cWrite = driverConfig.i2cWrite;
@@ -341,16 +363,13 @@ Status ADS1115::bind(const DriverConfig& driverConfig, const DeviceProfile& prof
 
 void ADS1115::unbind() {
   _config = Config{};
-  _driverConfig = DriverConfig{};
   _desiredProfile = DeviceProfile{};
   _appliedProfile = DeviceProfile{};
   _candidateProfile = DeviceProfile{};
   _bound = false;
   _initialized = false;
   _driverState = DriverState::UNINIT;
-  _hardwareConfigDirty = false;
-  _hardwareConfigDirtyError = Status::Ok();
-  _hardwareConfigDirtyAddress = kInvalidDirtyAddress;
+  _clearHardwareConfigDirty();
   _configurationState = ConfigurationState::UNBOUND;
   _configurationStateBeforeOperation = ConfigurationState::UNBOUND;
   _configGeneration = 0;
@@ -400,7 +419,7 @@ Status ADS1115::_beginOperation(OperationKind kind, uint32_t nowMs,
   _operationKind = kind;
   _operationState = OperationState::ACTIVE;
   _operationDeadlineMs = deadlineMs;
-  _activeTransferTimeoutMs = _driverConfig.transferTimeoutMs;
+  _activeTransferTimeoutMs = _config.i2cTimeoutMs;
   _operationToken.value = _nextOperationToken++;
   if (_nextOperationToken == 0) {
     _nextOperationToken = 1;
@@ -454,8 +473,6 @@ Status ADS1115::startApplyProfile(const DeviceProfile& profile, uint32_t nowMs,
   }
   _candidateProfile = profile;
   _configurationState = ConfigurationState::APPLYING;
-  _jobThresholdLow = profile.comparator.lowThreshold;
-  _jobThresholdHigh = profile.comparator.highThreshold;
   _jobConfigRegister = _buildConfigRegisterFor(profile, profile.defaultMux,
                                                 profile.defaultGain);
   _jobState = (_conversionNeedsReconciliation || _config.mode == Mode::CONTINUOUS)
@@ -560,10 +577,7 @@ PollResult ADS1115::poll(uint32_t nowMs, uint8_t maxTransactions) {
     }
     const uint32_t perCallbackBudget =
         budget == 0 ? remaining : remaining / budget;
-    _activeTransferTimeoutMs =
-        perCallbackBudget < _driverConfig.transferTimeoutMs
-            ? perCallbackBudget
-            : _driverConfig.transferTimeoutMs;
+    _activeTransferTimeoutMs = std::min(perCallbackBudget, _config.i2cTimeoutMs);
   }
 
   if (_deadlineReached(nowMs) && _jobState != JobState::WAIT_IDLE_AFTER_ABANDON) {
@@ -608,8 +622,6 @@ PollResult ADS1115::poll(uint32_t nowMs, uint8_t maxTransactions) {
           _configurationState = _configurationStateBeforeOperation;
           return _finishOperation(st, OperationState::FAILED, used);
         }
-        _jobThresholdLow = _candidateProfile.comparator.lowThreshold;
-        _jobThresholdHigh = _candidateProfile.comparator.highThreshold;
         _jobConfigRegister = _buildConfigRegisterFor(
             _candidateProfile, _candidateProfile.defaultMux,
             _candidateProfile.defaultGain);
@@ -639,8 +651,8 @@ PollResult ADS1115::poll(uint32_t nowMs, uint8_t maxTransactions) {
         if (used >= budget) {
           return _pollResult(_lastJobStatus, used);
         }
-        Status st = _writeRegister16Tracked(cmd::REG_LO_THRESH,
-                                            static_cast<uint16_t>(_jobThresholdLow));
+        Status st = _writeRegister16Tracked(
+            cmd::REG_LO_THRESH, static_cast<uint16_t>(_candidateProfile.comparator.lowThreshold));
         used++;
         if (!st.ok()) {
           if (_jobAnyWriteConfirmed || isUncertainWriteFailure(st.code)) {
@@ -664,8 +676,8 @@ PollResult ADS1115::poll(uint32_t nowMs, uint8_t maxTransactions) {
         if (used >= budget) {
           return _pollResult(_lastJobStatus, used);
         }
-        Status st = _writeRegister16Tracked(cmd::REG_HI_THRESH,
-                                            static_cast<uint16_t>(_jobThresholdHigh));
+        Status st = _writeRegister16Tracked(
+            cmd::REG_HI_THRESH, static_cast<uint16_t>(_candidateProfile.comparator.highThreshold));
         used++;
         if (!st.ok()) {
           _configurationState = ConfigurationState::UNKNOWN;
@@ -697,9 +709,9 @@ PollResult ADS1115::poll(uint32_t nowMs, uint8_t maxTransactions) {
         if (used >= budget) {
           return _pollResult(_lastJobStatus, used);
         }
-        Status st = _verifyJobReadback(cmd::REG_LO_THRESH,
-                                       static_cast<uint16_t>(_jobThresholdLow),
-                                       "Low threshold readback mismatch");
+        Status st = _verifyJobReadback(
+            cmd::REG_LO_THRESH, static_cast<uint16_t>(_candidateProfile.comparator.lowThreshold),
+            "Low threshold readback mismatch");
         used++;
         if (!st.ok()) {
           _configurationState = ConfigurationState::UNKNOWN;
@@ -714,9 +726,9 @@ PollResult ADS1115::poll(uint32_t nowMs, uint8_t maxTransactions) {
         if (used >= budget) {
           return _pollResult(_lastJobStatus, used);
         }
-        Status st = _verifyJobReadback(cmd::REG_HI_THRESH,
-                                       static_cast<uint16_t>(_jobThresholdHigh),
-                                       "High threshold readback mismatch");
+        Status st = _verifyJobReadback(
+            cmd::REG_HI_THRESH, static_cast<uint16_t>(_candidateProfile.comparator.highThreshold),
+            "High threshold readback mismatch");
         used++;
         if (!st.ok()) {
           _configurationState = ConfigurationState::UNKNOWN;
@@ -1136,25 +1148,7 @@ Status ADS1115::begin(const Config& config) {
     return Status::Error(Err::INVALID_CONFIG, "ALERT/RDY gpioRead required");
   }
 
-  DeviceProfile profile;
-  profile.i2cAddress = requestedConfig.i2cAddress;
-  profile.defaultMux = requestedConfig.mux;
-  profile.defaultGain = requestedConfig.gain;
-  profile.dataRate = requestedConfig.dataRate;
-  profile.mode = requestedConfig.mode;
-  profile.comparator.mode = requestedConfig.compMode;
-  profile.comparator.polarity = requestedConfig.compPolarity;
-  profile.comparator.latch = requestedConfig.compLatch;
-  profile.comparator.queue = requestedConfig.compQueue;
-  profile.comparator.lowThreshold = requestedConfig.compThresholdLow;
-  profile.comparator.highThreshold = requestedConfig.compThresholdHigh;
-  if (isAlertRdyModeConfigured(requestedConfig)) {
-    profile.comparator.use = ComparatorUse::CONVERSION_READY;
-  } else if (requestedConfig.compQueue == ComparatorQueue::DISABLE) {
-    profile.comparator.use = ComparatorUse::OFF;
-  } else {
-    profile.comparator.use = ComparatorUse::THRESHOLD;
-  }
+  const DeviceProfile profile = profileFromConfig(requestedConfig);
   Status st = validateDeviceProfile(profile);
   if (!st.ok()) {
     return st;
@@ -1186,7 +1180,6 @@ Status ADS1115::begin(const Config& config) {
   _config.offlineThreshold = requestedConfig.offlineThreshold == 0
                                  ? 1
                                  : requestedConfig.offlineThreshold;
-  _config.strictInitVerify = true;
 
   const uint32_t nowMs = requestedConfig.nowMs != nullptr
                              ? requestedConfig.nowMs(requestedConfig.timeUser)
@@ -1354,18 +1347,11 @@ Status ADS1115::probe() {
 
 Status ADS1115::_probeRaw() {
   uint16_t configReg = 0;
-  Status st = _readRegister16Raw(cmd::REG_CONFIG, configReg);
-  if (!st.ok()) {
-    if (st.code == Err::INVALID_CONFIG || st.code == Err::INVALID_PARAM) {
-      return st;
-    }
-    if (isDefiniteAddressAbsence(st.code)) {
-      return Status::Error(Err::DEVICE_NOT_FOUND, "ADS1115 address not acknowledged",
-                           st.detail);
-    }
-    return st;
+  const Status st = _readRegister16Raw(cmd::REG_CONFIG, configReg);
+  if (isDefiniteAddressAbsence(st.code)) {
+    return Status::Error(Err::DEVICE_NOT_FOUND, "ADS1115 address not acknowledged", st.detail);
   }
-  return Status::Ok();
+  return st;
 }
 
 Status ADS1115::recover() {
@@ -1443,40 +1429,7 @@ bool ADS1115::usesAlertRdyPinForConversionReady() const {
 // ============================================================================
 
 Status ADS1115::startConversion() {
-  if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "Driver not initialized");
-  }
-  if (_jobActive) {
-    return _jobBusyStatus();
-  }
-  if (_config.mode == Mode::CONTINUOUS) {
-    return Status::Error(Err::UNSUPPORTED_OPERATION, "Continuous mode active");
-  }
-  if (_singleShotMayBeActive()) {
-    return Status::Error(Err::BUSY, "Conversion already in progress");
-  }
-
-  uint16_t configReg = _buildConfigRegister() | cmd::OS_START;
-  Status st = _writeRegister16Tracked(cmd::REG_CONFIG, configReg);
-  const bool completionMsValid = _config.nowMs != nullptr;
-  const uint32_t completionMs = completionMsValid ? _nowMs() : 0;
-  if (!st.ok()) {
-    _markHardwareConfigDirtyIfClean(st);
-    if (isUncertainWriteFailure(st.code)) {
-      _conversionStarted = true;
-      _conversionReady = false;
-      _conversionStartMs = completionMs;
-      _conversionStartMsValid = completionMsValid;
-      _configurationState = ConfigurationState::UNKNOWN;
-    }
-    return st;
-  }
-
-  _conversionStarted = true;
-  _conversionReady = false;
-  _conversionStartMs = completionMs;
-  _conversionStartMsValid = completionMsValid;
-  return Status{Err::IN_PROGRESS, 0, "Conversion started"};
+  return startConversion(_config.mux);
 }
 
 Status ADS1115::startConversion(Mux mux) {
@@ -1645,13 +1598,6 @@ Status ADS1115::readRaw(int16_t& out) {
 }
 
 Status ADS1115::readLatestRaw(int16_t& out) {
-  if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "Driver not initialized");
-  }
-  if (_jobActive) {
-    return _jobBusyStatus();
-  }
-
   uint16_t rawReg = 0;
   Status st = readRegister16(cmd::REG_CONVERSION, rawReg);
   if (!st.ok()) {
@@ -1843,7 +1789,7 @@ Status ADS1115::startApplyConfigJob() {
   const uint32_t nowMs = _nowMs();
   const uint32_t durationMs = compatibilityProfileBudgetMs(_config.i2cTimeoutMs);
   OperationToken token;
-  return startApplyProfile(_profileFromConfig(), nowMs, nowMs + durationMs, token);
+  return startApplyProfile(profileFromConfig(_config), nowMs, nowMs + durationMs, token);
 }
 
 PollResult ADS1115::pollApplyConfig(uint32_t nowMs, uint8_t maxInstructions) {
@@ -1960,12 +1906,6 @@ Status ADS1115::setMode(Mode mode) {
 }
 
 Status ADS1115::readConfig(uint16_t& config) {
-  if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "Driver not initialized");
-  }
-  if (_jobActive) {
-    return _jobBusyStatus();
-  }
   return readRegister16(cmd::REG_CONFIG, config);
 }
 
@@ -2025,7 +1965,7 @@ Status ADS1115::writeConfig(uint16_t config) {
     _requireConversionReconciliation();
   }
 
-  _desiredProfile = _profileFromConfig();
+  _desiredProfile = profileFromConfig(_config);
 
   _configurationState = ConfigurationState::UNKNOWN;
 
@@ -2063,7 +2003,7 @@ Status ADS1115::setThresholds(int16_t low, int16_t high) {
 
   _config.compThresholdLow = low;
   _config.compThresholdHigh = high;
-  _desiredProfile = _profileFromConfig();
+  _desiredProfile = profileFromConfig(_config);
   _configurationState = ConfigurationState::UNKNOWN;
   return Status::Ok();
 }
@@ -2227,7 +2167,7 @@ Status ADS1115::_applyCachedConfigSynchronously() {
   const uint32_t nowMs = _config.nowMs != nullptr ? _nowMs() : 0;
   const uint32_t budgetMs = compatibilityProfileBudgetMs(_config.i2cTimeoutMs);
   OperationToken token;
-  Status st = startApplyProfile(_profileFromConfig(), nowMs, nowMs + budgetMs, token);
+  Status st = startApplyProfile(profileFromConfig(_config), nowMs, nowMs + budgetMs, token);
   if (st.code != Err::IN_PROGRESS) {
     return st;
   }
@@ -2282,23 +2222,7 @@ Status ADS1115::_runCompatibilityOperation(OperationToken token) {
 }
 
 Status ADS1115::disableComparator() {
-  if (!_initialized) {
-    return Status::Error(Err::NOT_INITIALIZED, "Driver not initialized");
-  }
-  if (_jobActive) {
-    return _jobBusyStatus();
-  }
-  if (_singleShotMayBeActive()) {
-    return _activeHardwareBusyStatus();
-  }
-
-  const ComparatorQueue oldQueue = _config.compQueue;
-  _config.compQueue = ComparatorQueue::DISABLE;
-  Status st = _writeConfigOnly();
-  if (!st.ok()) {
-    _config.compQueue = oldQueue;
-  }
-  return st;
+  return setComparatorQueue(ComparatorQueue::DISABLE);
 }
 
 // ============================================================================
@@ -2413,8 +2337,6 @@ void ADS1115::_resetOperationScratch() {
   _jobState = JobState::IDLE;
   _lastJobStatus = Status::Ok();
   _jobConfigRegister = 0;
-  _jobThresholdLow = 0;
-  _jobThresholdHigh = 0;
   _channelRequest = ChannelRequest{};
   _jobStartWriteAttempted = false;
   _jobAnyWriteConfirmed = false;
@@ -2442,29 +2364,6 @@ void ADS1115::_loadProfileIntoConfig(const DeviceProfile& profile) {
   _config.compQueue = profile.comparator.queue;
   _config.compThresholdLow = profile.comparator.lowThreshold;
   _config.compThresholdHigh = profile.comparator.highThreshold;
-}
-
-DeviceProfile ADS1115::_profileFromConfig() const {
-  DeviceProfile profile;
-  profile.i2cAddress = _config.i2cAddress;
-  profile.defaultMux = _config.mux;
-  profile.defaultGain = _config.gain;
-  profile.dataRate = _config.dataRate;
-  profile.mode = _config.mode;
-  profile.comparator.mode = _config.compMode;
-  profile.comparator.polarity = _config.compPolarity;
-  profile.comparator.latch = _config.compLatch;
-  profile.comparator.queue = _config.compQueue;
-  profile.comparator.lowThreshold = _config.compThresholdLow;
-  profile.comparator.highThreshold = _config.compThresholdHigh;
-  if (isAlertRdyModeConfigured(_config)) {
-    profile.comparator.use = ComparatorUse::CONVERSION_READY;
-  } else if (_config.compQueue == ComparatorQueue::DISABLE) {
-    profile.comparator.use = ComparatorUse::OFF;
-  } else {
-    profile.comparator.use = ComparatorUse::THRESHOLD;
-  }
-  return profile;
 }
 
 uint16_t ADS1115::_buildConfigRegisterFor(const DeviceProfile& profile, Mux mux,
@@ -2639,10 +2538,6 @@ Status ADS1115::_readRegister16Raw(uint8_t reg, uint16_t& value) {
 // ============================================================================
 
 Status ADS1115::_updateHealth(const Status& st) {
-  if (st.inProgress()) {
-    return st;
-  }
-
   const uint32_t nowMs = _jobActive ? _pollNowMs : _nowMs();
 
   if (st.ok()) {
@@ -2726,7 +2621,7 @@ Status ADS1115::_writeConfigOnly(uint32_t previousPeriodMs) {
   // The operator's mutation is the new desired profile, so a later
   // recover()/startRecover() replays what was set instead of silently
   // reverting to the profile captured at bind()/begin().
-  _desiredProfile = _profileFromConfig();
+  _desiredProfile = profileFromConfig(_config);
   _configurationState = ConfigurationState::UNKNOWN;
   return Status::Ok();
 }
@@ -2786,7 +2681,7 @@ void ADS1115::_clearHardwareConfigDirty() {
 }
 
 uint16_t ADS1115::_buildConfigRegister() const {
-  return _buildConfigRegisterFor(_profileFromConfig(), _config.mux, _config.gain);
+  return _buildConfigRegisterFor(profileFromConfig(_config), _config.mux, _config.gain);
 }
 
 uint32_t ADS1115::_nowMs() const {

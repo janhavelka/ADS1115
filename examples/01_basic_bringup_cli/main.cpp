@@ -618,7 +618,6 @@ ADS1115::Status beginDriverAtAddress(uint8_t address) {
   lastAddressSelectionStatus = st;
   if (st.ok()) {
     activeI2cAddress = address;
-    requestedI2cAddress = address;
     rememberVerifiedOwnerProfile();
   }
   return st;
@@ -1090,12 +1089,9 @@ void runStressMix(int count) {
   ADS1115::Status prepStatus = ADS1115::Status::Ok();
   HealthSnapshot<ADS1115::ADS1115> healthBefore;
   healthBefore.capture(device);
-  const uint32_t successBefore = device.totalSuccess();
-  const uint32_t failBefore = device.totalFailures();
   const uint32_t startMs = millis();
   uint32_t okTotal = 0;
   uint32_t failTotal = 0;
-  bool hasFailure = false;
   ADS1115::Status firstFailure = ADS1115::Status::Ok();
   ADS1115::Status lastFailure = ADS1115::Status::Ok();
 
@@ -1174,9 +1170,8 @@ void runStressMix(int count) {
     } else {
       stats[op].fail++;
       failTotal++;
-      if (!hasFailure) {
+      if (firstFailure.ok()) {
         firstFailure = st;
-        hasFailure = true;
       }
       lastFailure = st;
       LOGV(verboseMode, "[%d] %s failed: %s", i, stats[op].name, errToStr(st.code));
@@ -1198,6 +1193,8 @@ void runStressMix(int count) {
   const uint32_t elapsed = millis() - startMs;
   HealthSnapshot<ADS1115::ADS1115> healthAfter;
   healthAfter.capture(device);
+  const uint32_t successDelta = healthAfter.totalSuccess - healthBefore.totalSuccess;
+  const uint32_t failDelta = healthAfter.totalFailures - healthBefore.totalFailures;
 
   Serial.println("=== stress_mix summary ===");
   printActiveAddress();
@@ -1235,8 +1232,6 @@ void runStressMix(int count) {
                   opPct,
                   LOG_COLOR_RESET);
   }
-  const uint32_t successDelta = device.totalSuccess() - successBefore;
-  const uint32_t failDelta = device.totalFailures() - failBefore;
   Serial.printf("  Health delta: %ssuccess +%lu%s, %sfailures +%lu%s\n",
                 cli::nonZeroGoodColor(successDelta),
                 static_cast<unsigned long>(successDelta),
@@ -1260,7 +1255,7 @@ void runStressMix(int count) {
     Serial.println("  Prep failure:");
     printStatus(prepStatus);
   }
-  if (hasFailure) {
+  if (!firstFailure.ok()) {
     Serial.println("  First failure:");
     printStatus(firstFailure);
     if (failTotal > 1U) {
@@ -1273,12 +1268,9 @@ void runStressMix(int count) {
 void runStress(int count) {
   HealthSnapshot<ADS1115::ADS1115> healthBefore;
   healthBefore.capture(device);
-  const uint32_t successBefore = device.totalSuccess();
-  const uint32_t failBefore = device.totalFailures();
   const uint32_t startMs = millis();
   int ok = 0;
   int fail = 0;
-  bool hasFailure = false;
   ADS1115::Status firstFailure = ADS1115::Status::Ok();
   ADS1115::Status lastFailure = ADS1115::Status::Ok();
 
@@ -1292,9 +1284,8 @@ void runStress(int count) {
       LOGV(verboseMode, "  %d: %d (%.6f V)", i + 1, raw, device.rawToVoltage(raw));
     } else {
       fail++;
-      if (!hasFailure) {
+      if (firstFailure.ok()) {
         firstFailure = st;
-        hasFailure = true;
       }
       lastFailure = st;
       if (verboseMode) {
@@ -1311,10 +1302,10 @@ void runStress(int count) {
   const uint32_t elapsed = millis() - startMs;
   const float pct =
       (count > 0) ? (100.0f * static_cast<float>(ok) / static_cast<float>(count)) : 0.0f;
-  const uint32_t successDelta = device.totalSuccess() - successBefore;
-  const uint32_t failDelta = device.totalFailures() - failBefore;
   HealthSnapshot<ADS1115::ADS1115> healthAfter;
   healthAfter.capture(device);
+  const uint32_t successDelta = healthAfter.totalSuccess - healthBefore.totalSuccess;
+  const uint32_t failDelta = healthAfter.totalFailures - healthBefore.totalFailures;
 
   Serial.println("=== Stress Summary ===");
   printActiveAddress();
@@ -1345,7 +1336,7 @@ void runStress(int count) {
                 LOG_COLOR_RESET);
   Serial.println("  Health changes:");
   printHealthDiff(healthBefore, healthAfter);
-  if (hasFailure) {
+  if (!firstFailure.ok()) {
     Serial.println("  Failure details:");
     Serial.println("  First failure:");
     printStatus(firstFailure);
