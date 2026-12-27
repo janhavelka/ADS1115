@@ -453,6 +453,24 @@ but its behavior has intentionally hardened in 2.0:
 | Continuous mode | Latest-register diagnostics only; owner-safe `startRead()` deliberately rejects it. |
 | Legacy staged jobs | Compatibility wrappers over the owner operation engine. |
 
+In continuous mode, `readRaw()` and `readLatestRaw()` return the latest register
+value immediately. Check `readConversionReady()` first for a fresh sample.
+After a typed CONFIG change, the ADC finishes any conversion already in
+progress under its old settings (TI SBAS444E §7.4.2.2). The driver allows
+the longer of the previous and new guarded periods, or any longer remaining
+time from an earlier change, then one full period at the new rate. Switching
+from 8 to 860 SPS therefore takes 140 + 3 = 143 ms from write completion.
+An early read preserves that deadline and also requires one current period
+after the read. Without `Config::nowMs`, use advancing `service(nowMs)` or
+`tick(nowMs)` calls to arm and advance timing.
+
+In direct single-shot mode, prefer `readRaw()` for a readiness-checked read.
+If you verified idle independently and used `readLatestRaw()` before the
+driver confirmed completion, call `readConversionReady()` and wait for `OK`
+with `ready=true` before starting again. The bypass preserves the original
+start time. Reading the conversion register alone cannot prove the ADC is
+idle. If the driver had already reported ready, no second check is needed.
+
 Status enum values from 1.x retain their numeric values. New 2.0 values are
 appended: `CANCELLED`, `CONFIG_UNKNOWN`, `RESULT_NOT_AVAILABLE`,
 `TOKEN_MISMATCH`, and `INDETERMINATE`. Version 2.0 was a major release because

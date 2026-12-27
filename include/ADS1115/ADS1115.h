@@ -557,8 +557,14 @@ public:
 
   /// Check conversion readiness with explicit error reporting.
   /// Readiness is always gated on the elapsed conversion interval first.
-  /// Single-shot mode then polls the OS bit, and continuous mode tracks the
-  /// configured data-rate interval between fresh samples. When the pin and
+  /// In continuous mode, allow two guarded periods after initialization or
+  /// replay. A typed CONFIG change also accounts for any slower conversion
+  /// still in flight before allowing a full period at the new settings.
+  /// Successful readRaw() and readLatestRaw() calls start a one-period wait
+  /// without shortening an outstanding settling interval. If shutdown or
+  /// replay stops continuous sampling but cannot finish, readiness returns
+  /// CONFIG_UNKNOWN until the driver reconciles the hardware state.
+  /// Single-shot mode polls the OS bit after the interval. When the pin and
   /// conversion-ready thresholds are configured, an asserted ALERT/RDY level
   /// substitutes for the single-shot OS read; that shortcut also skips the
   /// config-drift comparison the OS read performs, and it has no effect in
@@ -597,6 +603,10 @@ public:
   /// In continuous mode this is the latest register contents and does not wait
   /// for a fresh sample interval. In single-shot mode this bypasses readiness
   /// checks and should be used only when the caller has established readiness.
+  /// A bypass read alone cannot establish idle. If a direct single shot is
+  /// still tracked, call readConversionReady() to confirm completion before
+  /// restarting. The original conversion interval still applies.
+  /// Transaction count: one conversion-register read on an admitted call.
   /// @param[out] out Signed conversion code.
   /// @return Status::Ok() on a successful register read.
   Status readLatestRaw(int16_t& out);
@@ -950,10 +960,11 @@ private:
 
   // === Internal ===
   Status _readConversionReadyAt(uint32_t nowMs, bool& ready);
+  void _restartContinuousTiming(uint32_t minimumLeadMs);
   Status _probeRaw();
   Status _applyCachedConfigSynchronously();
   Status _runCompatibilityOperation(OperationToken token);
-  Status _writeConfigOnly();
+  Status _writeConfigOnly(uint32_t previousPeriodMs = 0);
   void _requireConversionReconciliation();
   void _replaceHardwareConfigDirty(const Status& st);
   void _markHardwareConfigDirtyIfClean(const Status& st);
@@ -1049,8 +1060,8 @@ private:
   bool _conversionReady = false;
   uint32_t _conversionStartMs = 0;
   bool _conversionStartMsValid = false;
-  uint8_t _continuousSettlePeriods = 1;
   int16_t _lastRawValue = 0;
+  uint32_t _continuousLeadMs = 0;  // Wait before one full current-rate period.
 };
 
 } // namespace ADS1115

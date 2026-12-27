@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Continuous readiness now accounts for a slower conversion still running
+  across rate changes, repeated CONFIG updates and early register reads.
+  An interrupted shutdown or replay can no longer report fresh samples
+  from a stopped ADC.
+- Direct single-shot `readLatestRaw()` preserves active timing so ordinary
+  readiness polling can confirm completion and allow the next start.
+
 ### Changed
 
 - Stop recompiling the Arduino framework whenever the build metadata changes:

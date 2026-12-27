@@ -3,6 +3,8 @@
 
 #include "ADS1115/ADS1115.h"
 
+#include <algorithm>
+
 namespace ADS1115 {
 
 namespace {
@@ -363,7 +365,7 @@ void ADS1115::unbind() {
   _conversionReady = false;
   _conversionStartMs = 0;
   _conversionStartMsValid = false;
-  _continuousSettlePeriods = 1;
+  _continuousLeadMs = 0;
   _lastRawValue = 0;
   _sampleSequence = 0;
   _terminalResultAvailable = false;
@@ -815,7 +817,7 @@ PollResult ADS1115::poll(uint32_t nowMs, uint8_t maxTransactions) {
           }
         }
         _conversionStarted = (_config.mode == Mode::CONTINUOUS);
-        _continuousSettlePeriods = (_config.mode == Mode::CONTINUOUS) ? 2 : 1;
+        _continuousLeadMs = _conversionStarted ? getConversionTimeMs() : 0U;
         _conversionReady = false;
         // The CONFIG verification callback can block after nowMs was sampled.
         // Arm continuous settling only from a later readiness/service call.
@@ -1216,7 +1218,7 @@ Status ADS1115::service(uint32_t nowMs) {
       return Status::Ok();
     }
     // _readConversionReadyAt() owns the whole readiness rule, including the
-    // two-period continuous settle. It returns OK without touching the bus
+    // continuous settling interval. It returns OK without touching the bus
     // while the interval is still running, so do not duplicate the gate here.
     bool ready = false;
     return _readConversionReadyAt(nowMs, ready);
@@ -1559,9 +1561,9 @@ Status ADS1115::_readConversionReadyAt(uint32_t nowMs, bool& ready) {
   }
   if (!_conversionStarted) {
     if (_config.mode == Mode::CONTINUOUS) {
-      _conversionStarted = true;
-      _conversionStartMs = nowMs;
-      _conversionStartMsValid = true;
+      // An interrupted replay or shutdown can leave the ADC stopped while
+      // the cached mode is still continuous. Elapsed time cannot restart it.
+      return Status::Error(Err::CONFIG_UNKNOWN, "Continuous conversion stopped");
     }
     return Status::Ok();
   }
@@ -1574,23 +1576,16 @@ Status ADS1115::_readConversionReadyAt(uint32_t nowMs, bool& ready) {
     return Status::Ok();
   }
 
-  const uint32_t requiredPeriods =
-      _config.mode == Mode::CONTINUOUS ? _continuousSettlePeriods : 1U;
-  if ((nowMs - _conversionStartMs) < getConversionTimeMs() * requiredPeriods) {
+  const bool continuous = _config.mode == Mode::CONTINUOUS;
+  const uint32_t waitMs = getConversionTimeMs() + (continuous ? _continuousLeadMs : 0U);
+  if ((nowMs - _conversionStartMs) < waitMs) {
     return Status::Ok();
   }
 
-  if (isAlertRdyAsserted(_config)) {
-    _conversionStarted = (_config.mode == Mode::CONTINUOUS);
+  if (isAlertRdyAsserted(_config) || continuous) {
+    _conversionStarted = continuous;
     _conversionReady = true;
-    _continuousSettlePeriods = 1;
-    ready = true;
-    return Status::Ok();
-  }
-
-  if (_config.mode == Mode::CONTINUOUS) {
-    _conversionReady = true;
-    _continuousSettlePeriods = 1;
+    _continuousLeadMs = 0;
     ready = true;
     return Status::Ok();
   }
@@ -1666,12 +1661,12 @@ Status ADS1115::readLatestRaw(int16_t& out) {
 
   if (_config.mode == Mode::SINGLE_SHOT) {
     _conversionReady = false;
-    _conversionStartMsValid = false;
-  } else {
-    _conversionStarted = true;
-    _conversionReady = false;
-    _conversionStartMs = (_config.nowMs != nullptr) ? _nowMs() : 0;
-    _conversionStartMsValid = _config.nowMs != nullptr;
+    // A register read alone cannot establish idle. Keep a pending OS poll due.
+    if (!_conversionStarted) {
+      _conversionStartMsValid = false;
+    }
+  } else if (_conversionStarted) {
+    _restartContinuousTiming(0U);
   }
 
   return Status::Ok();
@@ -1931,8 +1926,9 @@ Status ADS1115::setDataRate(DataRate rate) {
     return _activeHardwareBusyStatus();
   }
   const DataRate oldDataRate = _config.dataRate;
+  const uint32_t previousPeriodMs = getConversionTimeMs();
   _config.dataRate = rate;
-  Status st = _writeConfigOnly();
+  Status st = _writeConfigOnly(previousPeriodMs);
   if (!st.ok()) {
     _config.dataRate = oldDataRate;
   }
@@ -2004,6 +2000,7 @@ Status ADS1115::writeConfig(uint16_t config) {
       ((static_cast<uint16_t>(requestedGain) << cmd::BIT_PGA) & cmd::MASK_PGA));
 
   const Mode previousMode = _config.mode;
+  const uint32_t previousPeriodMs = previousMode == Mode::CONTINUOUS ? getConversionTimeMs() : 0U;
   Status st = _writeRegister16Tracked(cmd::REG_CONFIG, config);
   if (!st.ok()) {
     _markHardwareConfigDirtyIfClean(st);
@@ -2025,11 +2022,7 @@ Status ADS1115::writeConfig(uint16_t config) {
     _conversionStartMs = (_config.nowMs != nullptr) ? _nowMs() : 0;
     _conversionStartMsValid = _config.nowMs != nullptr;
   } else if (_config.mode == Mode::CONTINUOUS) {
-    _conversionStarted = true;
-    _conversionReady = false;
-    _conversionStartMs = (_config.nowMs != nullptr) ? _nowMs() : 0;
-    _conversionStartMsValid = _config.nowMs != nullptr;
-    _continuousSettlePeriods = 2;
+    _restartContinuousTiming(std::max(previousPeriodMs, getConversionTimeMs()));
   } else {
     _conversionStarted = false;
     _conversionReady = false;
@@ -2697,7 +2690,23 @@ Status ADS1115::_updateHealth(const Status& st) {
 // Internal
 // ============================================================================
 
-Status ADS1115::_writeConfigOnly() {
+void ADS1115::_restartContinuousTiming(uint32_t minimumLeadMs) {
+  // TI SBAS444E section 7.4.2.2: an in-flight conversion keeps its old
+  // settings. Carry only its remaining time, never the whole settling wait.
+  // A latest read adds no lead, but still requires one period after the read.
+  const uint32_t nowMs = _nowMs();
+  if (_config.nowMs != nullptr && _conversionStartMsValid) {
+    const uint32_t elapsedMs = nowMs - _conversionStartMs;
+    _continuousLeadMs = elapsedMs < _continuousLeadMs ? _continuousLeadMs - elapsedMs : 0U;
+  }
+  _continuousLeadMs = std::max(_continuousLeadMs, minimumLeadMs);
+  _conversionStarted = true;
+  _conversionReady = false;
+  _conversionStartMs = nowMs;
+  _conversionStartMsValid = _config.nowMs != nullptr;
+}
+
+Status ADS1115::_writeConfigOnly(uint32_t previousPeriodMs) {
   const bool wasConverting = _conversionStarted;
   Status st = _writeRegister16Tracked(cmd::REG_CONFIG, _buildConfigRegister());
   if (!st.ok()) {
@@ -2706,10 +2715,7 @@ Status ADS1115::_writeConfigOnly() {
   }
 
   if (_config.mode == Mode::CONTINUOUS) {
-    _conversionStarted = true;
-    _conversionStartMs = (_config.nowMs != nullptr) ? _nowMs() : 0;
-    _conversionStartMsValid = _config.nowMs != nullptr;
-    _continuousSettlePeriods = 2;
+    _restartContinuousTiming(std::max(previousPeriodMs, getConversionTimeMs()));
   } else {
     _conversionStarted = false;
     _conversionStartMs = 0;
@@ -2730,6 +2736,7 @@ Status ADS1115::_writeConfigOnly() {
 
 void ADS1115::_requireConversionReconciliation() {
   _conversionNeedsReconciliation = true;
+  _continuousLeadMs = 0;
   _conversionStarted = true;
   _conversionReady = false;
   _conversionStartMsValid = false;
