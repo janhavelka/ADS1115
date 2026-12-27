@@ -366,6 +366,7 @@ void ADS1115::unbind() {
   _conversionStartMs = 0;
   _conversionStartMsValid = false;
   _continuousLeadMs = 0;
+  _lastServiceMs = 0;
   _lastRawValue = 0;
   _sampleSequence = 0;
   _terminalResultAvailable = false;
@@ -1212,6 +1213,7 @@ Status ADS1115::service(uint32_t nowMs) {
   }
 
   if (_conversionStarted && !_conversionReady) {
+    _lastServiceMs = nowMs;
     if (!_conversionStartMsValid) {
       _conversionStartMs = nowMs;
       _conversionStartMsValid = true;
@@ -1582,7 +1584,7 @@ Status ADS1115::_readConversionReadyAt(uint32_t nowMs, bool& ready) {
     return Status::Ok();
   }
 
-  if (isAlertRdyAsserted(_config) || continuous) {
+  if (continuous || isAlertRdyAsserted(_config)) {
     _conversionStarted = continuous;
     _conversionReady = true;
     _continuousLeadMs = 0;
@@ -1949,20 +1951,10 @@ Status ADS1115::setMode(Mode mode) {
     return _activeHardwareBusyStatus();
   }
   const Mode oldMode = _config.mode;
-  const bool oldConversionStarted = _conversionStarted;
-  const bool oldConversionReady = _conversionReady;
-  const uint32_t oldConversionStartMs = _conversionStartMs;
-  const bool oldConversionStartMsValid = _conversionStartMsValid;
   _config.mode = mode;
   Status st = _writeConfigOnly();
   if (!st.ok()) {
     _config.mode = oldMode;
-    if (!_conversionNeedsReconciliation) {
-      _conversionStarted = oldConversionStarted;
-      _conversionReady = oldConversionReady;
-      _conversionStartMs = oldConversionStartMs;
-      _conversionStartMsValid = oldConversionStartMsValid;
-    }
   }
   return st;
 }
@@ -2695,11 +2687,16 @@ void ADS1115::_restartContinuousTiming(uint32_t minimumLeadMs) {
   // settings. Carry only its remaining time, never the whole settling wait.
   // A latest read adds no lead, but still requires one period after the read.
   const uint32_t nowMs = _nowMs();
-  if (_config.nowMs != nullptr && _conversionStartMsValid) {
-    const uint32_t elapsedMs = nowMs - _conversionStartMs;
-    _continuousLeadMs = elapsedMs < _continuousLeadMs ? _continuousLeadMs - elapsedMs : 0U;
+  if (!_conversionStarted) {
+    // A stopped ADC has no old conversion, even if the cached mode is continuous.
+    _continuousLeadMs = getConversionTimeMs();
+  } else {
+    // Without a hook, credit only time already observed by service().
+    const uint32_t observedMs = _config.nowMs != nullptr ? nowMs : _lastServiceMs;
+    const uint32_t elapsedMs = _conversionStartMsValid ? observedMs - _conversionStartMs : 0U;
+    const uint32_t remainingMs = _continuousLeadMs - std::min(_continuousLeadMs, elapsedMs);
+    _continuousLeadMs = std::max(remainingMs, minimumLeadMs);
   }
-  _continuousLeadMs = std::max(_continuousLeadMs, minimumLeadMs);
   _conversionStarted = true;
   _conversionReady = false;
   _conversionStartMs = nowMs;
@@ -2718,6 +2715,7 @@ Status ADS1115::_writeConfigOnly(uint32_t previousPeriodMs) {
     _restartContinuousTiming(std::max(previousPeriodMs, getConversionTimeMs()));
   } else {
     _conversionStarted = false;
+    _conversionReady = false;
     _conversionStartMs = 0;
     _conversionStartMsValid = false;
     if (wasConverting) {
@@ -2725,7 +2723,6 @@ Status ADS1115::_writeConfigOnly(uint32_t previousPeriodMs) {
       _requireConversionReconciliation();
     }
   }
-  _conversionReady = false;
   // The operator's mutation is the new desired profile, so a later
   // recover()/startRecover() replays what was set instead of silently
   // reverting to the profile captured at bind()/begin().

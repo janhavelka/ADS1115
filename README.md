@@ -393,11 +393,9 @@ non-latching, ASSERT_1, `0x0000/0x8000` form.
 
 The production owner-safe read path uses CONFIG OS-bit polling. It does not own
 or sample a GPIO. Legacy ALERT/RDY support remains an advanced diagnostic path.
-The pin is sampled only after the worst-case conversion interval has already
-elapsed, so it is not an early-readiness signal: in single-shot mode an asserted
-pin only replaces the CONFIG OS read, which also means that read's config-drift
-check is skipped. In continuous mode the pin level changes nothing, because the
-elapsed interval alone already declares readiness.
+In single-shot mode the driver samples the pin only after the worst-case
+conversion interval. An asserted pin replaces the CONFIG OS read and skips
+that read's config-drift check. Continuous readiness uses elapsed time alone.
 ALERT/RDY is open drain and needs a board-selected pull-up. Conversion-ready
 pulses can be short (approximately 8 us in continuous mode), so a reviewed GPIO,
 edge/latch policy, and electrical validation are required before product use.
@@ -455,14 +453,17 @@ but its behavior has intentionally hardened in 2.0:
 
 In continuous mode, `readRaw()` and `readLatestRaw()` return the latest register
 value immediately. Check `readConversionReady()` first for a fresh sample.
-After a typed CONFIG change, the ADC finishes any conversion already in
+After a typed CONFIG change during sampling, the ADC finishes any conversion in
 progress under its old settings (TI SBAS444E §7.4.2.2). The driver allows
 the longer of the previous and new guarded periods, or any longer remaining
 time from an earlier change, then one full period at the new rate. Switching
 from 8 to 860 SPS therefore takes 140 + 3 = 143 ms from write completion.
 An early read preserves that deadline and also requires one current period
-after the read. Without `Config::nowMs`, use advancing `service(nowMs)` or
-`tick(nowMs)` calls to arm and advance timing.
+after the read. A restart from idle needs two periods at the new rate.
+Only verified replay restores profile trust after an interrupted shutdown.
+Without `Config::nowMs`, use advancing `service(nowMs)` or `tick(nowMs)` calls.
+The first call after a write arms the wait. Later changes retain the progress
+already measured by those calls.
 
 In direct single-shot mode, prefer `readRaw()` for a readiness-checked read.
 If you verified idle independently and used `readLatestRaw()` before the

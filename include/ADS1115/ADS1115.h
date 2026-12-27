@@ -557,13 +557,15 @@ public:
 
   /// Check conversion readiness with explicit error reporting.
   /// Readiness is always gated on the elapsed conversion interval first.
-  /// In continuous mode, allow two guarded periods after initialization or
-  /// replay. A typed CONFIG change also accounts for any slower conversion
-  /// still in flight before allowing a full period at the new settings.
+  /// In continuous mode, allow two guarded periods after initialization,
+  /// replay or restart from idle. After a typed CONFIG change, allow any
+  /// slower conversion in progress to finish before a full period at the
+  /// new settings.
   /// Successful readRaw() and readLatestRaw() calls start a one-period wait
   /// without shortening an outstanding settling interval. If shutdown or
   /// replay stops continuous sampling but cannot finish, readiness returns
-  /// CONFIG_UNKNOWN until the driver reconciles the hardware state.
+  /// CONFIG_UNKNOWN while stopped. Restarting a known idle ADC with a typed
+  /// write does not restore profile trust. Uncertain activity requires recovery.
   /// Single-shot mode polls the OS bit after the interval. When the pin and
   /// conversion-ready thresholds are configured, an asserted ALERT/RDY level
   /// substitutes for the single-shot OS read; that shortcut also skips the
@@ -1062,6 +1064,7 @@ private:
   bool _conversionStartMsValid = false;
   int16_t _lastRawValue = 0;
   uint32_t _continuousLeadMs = 0;  // Wait before one full current-rate period.
+  uint32_t _lastServiceMs = 0;     // Last observed time without a clock hook.
 };
 
 } // namespace ADS1115

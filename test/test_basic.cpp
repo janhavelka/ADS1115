@@ -1995,12 +1995,14 @@ void test_single_shot_failed_bypass_preserves_output_and_timer() {
   assertNoIoSince(bus, 1U, 2U);
 }
 
-static void beginSlowContinuous(ADS1115::ADS1115& dev, FakeBus& bus) {
+static void beginSlowContinuous(ADS1115::ADS1115& dev, FakeBus& bus,
+                                NowMsFn clock = fakeNowMs) {
   bus.modelConversionState = true;
   bus.reg[cmd::REG_CONVERSION] = 0x1234;
   Config cfg = makeConfig(bus);
   cfg.mode = Mode::CONTINUOUS;
   cfg.dataRate = DataRate::SPS_8;
+  cfg.nowMs = clock;
   TEST_ASSERT_TRUE(dev.begin(cfg).ok());
   TEST_ASSERT_EQUAL_UINT32(140U, bus.modeledConversionCompleteMs - bus.nowMs);
   resetIoCounters(bus);
@@ -2065,8 +2067,9 @@ void test_continuous_rapid_changes_carry_only_the_old_remainder() {
 }
 
 void test_continuous_early_reads_keep_settling_and_latest_read_boundaries() {
-  for (uint8_t readAgain = 0; readAgain < 2; ++readAgain) {
+  for (uint8_t secondReadSucceeds = 0; secondReadSucceeds < 2; ++secondReadSucceeds) {
     FakeBus bus;
+    bus.nowMs = UINT32_MAX - 6U;  // First read at wrap, second on the other side.
     ADS1115::ADS1115 dev;
     beginSlowContinuous(dev, bus);
     TEST_ASSERT_TRUE(dev.setDataRate(DataRate::SPS_860).ok());
@@ -2078,13 +2081,21 @@ void test_continuous_early_reads_keep_settling_and_latest_read_boundaries() {
     assertNoIoSince(bus, 1U, 1U);
     assertContinuousReadyAt(dev, bus, change + 12U, false);
     assertContinuousReadyAt(dev, bus, change + 140U, false);
-    if (!readAgain) {
+    bus.nowMs++;
+    raw = 0;
+    if (!secondReadSucceeds) {
+      // A failed read at +141 must leave the original +143 deadline intact.
+      bus.failReadOnCall = 2U;
+      bus.failReadStatus = Status::Error(Err::I2C_TIMEOUT, "latest timeout", -318);
+      TEST_ASSERT_TRUE(dev.readLatestRaw(raw).is(Err::I2C_TIMEOUT));
+      TEST_ASSERT_EQUAL_INT16(0, raw);
+      assertNoIoSince(bus, 1U, 2U);
       assertContinuousReadyAt(dev, bus, change + 142U, false);
       assertContinuousReadyAt(dev, bus, change + 143U, true);
       continue;
     }
-    bus.nowMs++;
     TEST_ASSERT_TRUE(dev.readLatestRaw(raw).ok());
+    TEST_ASSERT_EQUAL_INT16(0x1234, raw);
     assertNoIoSince(bus, 1U, 2U);
     assertContinuousReadyAt(dev, bus, change + 143U, false);
     assertContinuousReadyAt(dev, bus, change + 144U, true);
@@ -2107,19 +2118,27 @@ void test_continuous_rate_changes_gate_cached_ready_and_asserted_alert() {
   TEST_ASSERT_TRUE(dev.begin(cfg).ok());
   TEST_ASSERT_TRUE(dev.usesAlertRdyPinForConversionReady());
   assertContinuousReadyAt(dev, bus, bus.nowMs, false);
-  assertContinuousReadyAt(dev, bus, bus.nowMs + 6U, true);
+  assertContinuousReadyAt(dev, bus, bus.modeledConversionCompleteMs, false);
+  assertContinuousReadyAt(dev, bus, bus.modeledConversionCompleteMs, true);
   TEST_ASSERT_TRUE(dev.setDataRate(DataRate::SPS_860).ok());
-  assertContinuousReadyAt(dev, bus, bus.nowMs + 5U, false);
+  assertContinuousReadyAt(dev, bus, bus.modeledConversionCompleteMs, false);
+  assertContinuousReadyAt(dev, bus, bus.nowMs + 2U, false);
   assertContinuousReadyAt(dev, bus, bus.nowMs + 1U, true);
   TEST_ASSERT_TRUE(dev.setDataRate(DataRate::SPS_8).ok());
-  assertContinuousReadyAt(dev, bus, bus.nowMs + 279U, false);
-  assertContinuousReadyAt(dev, bus, bus.nowMs + 1U, true);
+  const uint32_t slower = bus.nowMs;
+  assertContinuousReadyAt(dev, bus, slower + 3U, false);
+  assertContinuousReadyAt(dev, bus, slower + 143U, false);
+  assertContinuousReadyAt(dev, bus, slower + 279U, false);
+  assertContinuousReadyAt(dev, bus, slower + 280U, true);
   // No old settling interval is pending. The typed CONFIG write must
   // capture the previous rate even when a ready indication was cached.
+  assertContinuousReadyAt(dev, bus, slower + 283U, true);
   const uint16_t config = (bus.reg[cmd::REG_CONFIG] & ~cmd::MASK_DR) | cmd::DR_860SPS;
   TEST_ASSERT_TRUE(dev.writeConfig(config).ok());
-  assertContinuousReadyAt(dev, bus, bus.nowMs + 142U, false);
-  assertContinuousReadyAt(dev, bus, bus.nowMs + 1U, true);
+  const uint32_t faster = bus.nowMs;
+  assertContinuousReadyAt(dev, bus, faster + 140U, false);
+  assertContinuousReadyAt(dev, bus, faster + 142U, false);
+  assertContinuousReadyAt(dev, bus, faster + 143U, true);
 }
 
 void test_continuous_rate_change_uses_post_write_clock_across_wrap() {
@@ -2128,33 +2147,58 @@ void test_continuous_rate_change_uses_post_write_clock_across_wrap() {
   bus.nowMs = UINT32_MAX - 287U;
   beginSlowContinuous(dev, bus);
   assertContinuousReadyAt(dev, bus, bus.nowMs, false);
-  assertContinuousReadyAt(dev, bus, bus.nowMs + 280U, true);
+  assertContinuousReadyAt(dev, bus, bus.modeledConversionCompleteMs, false);
+  assertContinuousReadyAt(dev, bus, bus.modeledConversionCompleteMs, true);
   bus.writeAdvanceMs = 7U;
   TEST_ASSERT_TRUE(dev.setDataRate(DataRate::SPS_860).ok());
   TEST_ASSERT_EQUAL_UINT32(UINT32_MAX, bus.nowMs);
+  assertContinuousReadyAt(dev, bus, bus.modeledConversionCompleteMs, false);
   assertContinuousReadyAt(dev, bus, 141U, false);
   assertContinuousReadyAt(dev, bus, 142U, true);
 }
 
 void test_continuous_clockless_rate_change_arms_on_service() {
   FakeBus bus;
-  bus.modelConversionState = true;
-  Config cfg = makeConfig(bus);
-  cfg.mode = Mode::CONTINUOUS;
-  cfg.dataRate = DataRate::SPS_8;
-  cfg.nowMs = nullptr;
   ADS1115::ADS1115 dev;
-  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
-  resetIoCounters(bus);
+  beginSlowContinuous(dev, bus, nullptr);
   TEST_ASSERT_TRUE(dev.setDataRate(DataRate::SPS_475).ok());
   TEST_ASSERT_TRUE(dev.setDataRate(DataRate::SPS_860).ok());
-  assertContinuousReadyAt(dev, bus, bus.nowMs + 200U, false);
+  assertContinuousReadyAt(dev, bus, bus.modeledConversionCompleteMs, false);
+  assertContinuousReadyAt(dev, bus, bus.nowMs + 60U, false);
   const uint32_t armed = bus.nowMs;
   TEST_ASSERT_TRUE(dev.service(armed).ok());
   dev.tick(armed + 142U);
   assertContinuousReadyAt(dev, bus, armed + 142U, false);
   TEST_ASSERT_TRUE(dev.service(armed + 143U).ok());
   assertContinuousReadyAt(dev, bus, armed + 143U, true);
+  assertNoIoSince(bus, 2U, 0U);
+}
+
+void test_continuous_clockless_rewrite_credits_only_serviced_time() {
+  FakeBus bus;
+  bus.nowMs = UINT32_MAX - 50U;
+  ADS1115::ADS1115 dev;
+  beginSlowContinuous(dev, bus, nullptr);
+  TEST_ASSERT_TRUE(dev.setDataRate(DataRate::SPS_860).ok());
+  const uint32_t start = bus.nowMs;
+  TEST_ASSERT_TRUE(dev.service(start).ok());
+  bus.nowMs += 100U;
+  dev.tick(bus.nowMs);
+  SettingsSnapshot snapshot;
+  TEST_ASSERT_TRUE(dev.getSettings(snapshot).ok());
+  TEST_ASSERT_EQUAL_UINT32(start, snapshot.conversionStartMs);
+
+  // 40 ms of the slow period remain. The next service call arms the
+  // 40 + 3 ms wait. The driver cannot time the gap after the MUX write.
+  TEST_ASSERT_TRUE(dev.setMux(Mux::AIN2_GND).ok());
+  bus.nowMs += 30U;
+  const uint32_t armed = bus.nowMs;
+  TEST_ASSERT_TRUE(dev.service(armed).ok());
+  assertContinuousReadyAt(dev, bus, start + 140U, false);
+  TEST_ASSERT_TRUE(dev.service(armed + 42U).ok());
+  assertContinuousReadyAt(dev, bus, armed + 42U, false);
+  TEST_ASSERT_TRUE(dev.service(armed + 43U).ok());
+  assertContinuousReadyAt(dev, bus, armed + 43U, true);
   assertNoIoSince(bus, 2U, 0U);
 }
 
@@ -2170,7 +2214,11 @@ void test_continuous_config_failure_and_raw_write_keep_recovery_contract() {
     bus.failWriteStatus = Status::Error(Err::I2C_NACK_ADDR, "absent", -315);
     TEST_ASSERT_TRUE(dev.setDataRate(DataRate::SPS_8).is(Err::I2C_NACK_ADDR));
     TEST_ASSERT_TRUE(dev.getDataRate() == DataRate::SPS_860);
+    bus.failWriteOnCall = 3U;
+    TEST_ASSERT_TRUE(dev.setMode(Mode::SINGLE_SHOT).is(Err::I2C_NACK_ADDR));
+    TEST_ASSERT_TRUE(dev.getMode() == Mode::CONTINUOUS);
     TEST_ASSERT_FALSE(dev.hardwareConfigDirty());
+    assertNoIoSince(bus, 3U, 0U);
     assertContinuousReadyAt(dev, bus, change + 140U, false);
     assertContinuousReadyAt(dev, bus, change + 142U, false);
     assertContinuousReadyAt(dev, bus, change + 143U, true);
@@ -2245,6 +2293,43 @@ void test_continuous_stopped_before_failed_replay_or_cancel_cannot_report_fresh(
     TEST_ASSERT_TRUE(bus.modeledConversionActive);
     assertContinuousReadyAt(dev, bus, bus.nowMs, false);
     assertContinuousReadyAt(dev, bus, bus.nowMs + 6U, true);
+  }
+}
+
+void test_continuous_restart_after_cancelled_stop_discards_old_settling_time() {
+  for (uint8_t viaConfig = 0; viaConfig < 2; ++viaConfig) {
+    FakeBus bus;
+    ADS1115::ADS1115 dev;
+    beginSlowContinuous(dev, bus);
+    if (!viaConfig) {
+      // Stop mid-transition with a fast cached rate and an old slow conversion.
+      TEST_ASSERT_TRUE(dev.setDataRate(DataRate::SPS_860).ok());
+    }
+
+    OperationToken token;
+    TEST_ASSERT_TRUE(dev.startShutdown(bus.nowMs, bus.nowMs + 1000U, token).inProgress());
+    TEST_ASSERT_FALSE(dev.poll(bus.nowMs, 1U).done);
+    TEST_ASSERT_TRUE(dev.cancelActiveOperation() == CancelDisposition::RECONCILIATION_REQUIRED);
+    TEST_ASSERT_TRUE(finishModeledOwnerOperation(dev, bus, token).status.is(Err::CANCELLED));
+    TEST_ASSERT_FALSE(bus.modeledConversionActive);
+
+    // Neither the old settling interval nor the cached rate describes a
+    // running conversion now. A direct restart needs two new periods.
+    resetIoCounters(bus);
+    if (viaConfig) {
+      const uint16_t config = (bus.reg[cmd::REG_CONFIG] &
+          ~(cmd::MASK_DR | cmd::MASK_MODE | cmd::MASK_OS)) | cmd::DR_860SPS;
+      TEST_ASSERT_TRUE(dev.writeConfig(config).ok());
+    } else {
+      TEST_ASSERT_TRUE(dev.setMode(Mode::CONTINUOUS).ok());
+    }
+    TEST_ASSERT_TRUE(bus.modeledConversionActive);
+    TEST_ASSERT_TRUE(dev.hardwareConfigDirty());
+    const uint32_t restart = bus.nowMs;
+    assertContinuousReadyAt(dev, bus, restart + 3U, false);
+    assertContinuousReadyAt(dev, bus, restart + 5U, false);
+    assertContinuousReadyAt(dev, bus, restart + 6U, true);
+    assertNoIoSince(bus, 1U, 0U);
   }
 }
 
@@ -7356,8 +7441,10 @@ int main() {
   RUN_TEST(test_continuous_rate_changes_gate_cached_ready_and_asserted_alert);
   RUN_TEST(test_continuous_rate_change_uses_post_write_clock_across_wrap);
   RUN_TEST(test_continuous_clockless_rate_change_arms_on_service);
+  RUN_TEST(test_continuous_clockless_rewrite_credits_only_serviced_time);
   RUN_TEST(test_continuous_config_failure_and_raw_write_keep_recovery_contract);
   RUN_TEST(test_continuous_stopped_before_failed_replay_or_cancel_cannot_report_fresh);
+  RUN_TEST(test_continuous_restart_after_cancelled_stop_discards_old_settling_time);
   RUN_TEST(test_continuous_readiness_waits_for_data_rate_interval);
   RUN_TEST(test_tick_marks_continuous_ready_without_config_poll_after_interval);
   RUN_TEST(test_continuous_read_raw_returns_latest_without_fresh_wait);

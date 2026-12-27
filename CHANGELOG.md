@@ -12,7 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Continuous readiness now accounts for a slower conversion still running
   across rate changes, repeated CONFIG updates and early register reads.
   An interrupted shutdown or replay can no longer report fresh samples
-  from a stopped ADC.
+  from a stopped ADC. Restarting from idle discards old delays, and clockless
+  changes preserve time already measured by `service()` or `tick()`.
 - Direct single-shot `readLatestRaw()` preserves active timing so ordinary
   readiness polling can confirm completion and allow the next start.
 
