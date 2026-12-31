@@ -780,9 +780,13 @@ public:
   /// codes are retained; their voltage meaning changes with PGA. Unlike raw
   /// writeRegister16(), this mutation becomes the profile replayed by recover().
   /// Ambiguous writes or leaving continuous mode can require idle reconciliation.
+  /// An enabled comparator queue needs usable retained thresholds, as described
+  /// for setComparatorQueue(). Raw writeRegister16() has no such check.
   /// Transaction count: one CONFIG write.
   /// @param config Raw 16-bit CONFIG value. PGA aliases 110b and 111b map to Gain::FSR_0_256V.
   /// @return Status::Ok() when the register is written and cache is updated.
+  /// INVALID_CONFIG without I2C when the queue would be enabled with unusable
+  /// retained thresholds.
   Status writeConfig(uint16_t config);
 
   /// @}
@@ -843,6 +847,10 @@ public:
   /// the datasheet conversion-ready pattern; use enableConversionReadyPin() for
   /// that. If the second write fails after the first reached hardware,
   /// hardwareConfigDirty() is set with the original error.
+  /// The write order depends on the cached pair, so a running comparator never
+  /// sees HI at or below LO between the writes. One transition has no such order:
+  /// from the conversion-ready pattern to low < 0 with high from 0 to the old low
+  /// threshold. Call disableComparator() first there.
   /// Transaction count: two threshold writes.
   /// @param low Low threshold raw code.
   /// @param high High threshold raw code.
@@ -852,10 +860,12 @@ public:
   /// Read signed comparator thresholds without changing the desired or cached
   /// applied profile.
   /// Matching values preserve an existing clean VERIFIED profile. A mismatch
-  /// invalidates full-profile trust until a complete apply/recover succeeds.
+  /// invalidates full-profile trust until a complete apply/recover succeeds and
+  /// sets hardwareConfigDirty() with READBACK_MISMATCH and the observed word as
+  /// detail. A mismatching low word counts even when the high read then fails.
   /// Transaction count: two threshold reads.
-  /// @param[out] low Low threshold raw code.
-  /// @param[out] high High threshold raw code.
+  /// @param[out] low Low threshold raw code; unchanged on failure.
+  /// @param[out] high High threshold raw code; unchanged on failure.
   /// @return Status::Ok() when both threshold registers are read.
   Status getThresholds(int16_t& low, int16_t& high);
 
@@ -890,11 +900,14 @@ public:
   ComparatorLatch getComparatorLatch() const { return _config.compLatch; }
 
   /// Set comparator queue depth or disable comparator.
+  /// Enabling the queue needs retained thresholds with HI above LO, or the
+  /// conversion-ready pattern (LO >= 0, HI < 0). Disabling always works.
   /// Success promotes the desired profile and sets trust UNKNOWN; complete a
   /// verified apply/recover before the next typed owner read.
   /// Transaction count: one CONFIG write.
   /// @param queue Comparator assertion queue depth.
-  /// @return Status::Ok() when CONFIG was written.
+  /// @return Status::Ok() when CONFIG was written; INVALID_CONFIG without I2C
+  /// when the retained thresholds do not allow an enabled queue.
   Status setComparatorQueue(ComparatorQueue queue);
   /// @return Cached comparator queue setting.
   ComparatorQueue getComparatorQueue() const { return _config.compQueue; }
@@ -971,6 +984,7 @@ private:
   void _requireConversionReconciliation();
   void _replaceHardwareConfigDirty(const Status& st);
   void _markHardwareConfigDirtyIfClean(const Status& st);
+  void _noteObservedThreshold(uint16_t observed, int16_t expected);
   void _clearHardwareConfigDirty();
   uint16_t _buildConfigRegister() const;
   uint32_t _nowMs() const;

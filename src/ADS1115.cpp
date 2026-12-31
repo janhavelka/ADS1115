@@ -130,6 +130,22 @@ bool isAlertRdyModeConfigured(const Config& cfg) {
          cfg.compQueue != ComparatorQueue::DISABLE;
 }
 
+// TI SBAS444E section 8.1.4: HI must exceed LO for comparator use. The only
+// other legal pair is the conversion-ready pattern of section 7.3.8.
+bool isReadyThresholdPattern(int16_t low, int16_t high) {
+  return low >= 0 && high < 0;
+}
+
+Status validateRetainedThresholds(ComparatorQueue queue, const Config& cfg) {
+  if (queue == ComparatorQueue::DISABLE ||
+      cfg.compThresholdHigh > cfg.compThresholdLow ||
+      isReadyThresholdPattern(cfg.compThresholdLow, cfg.compThresholdHigh)) {
+    return Status::Ok();
+  }
+  return Status::Error(Err::INVALID_CONFIG,
+                       "Retained thresholds do not allow an enabled comparator");
+}
+
 DeviceProfile profileFromConfig(const Config& config) {
   DeviceProfile profile;
   profile.i2cAddress = config.i2cAddress;
@@ -807,9 +823,10 @@ PollResult ADS1115::poll(uint32_t nowMs, uint8_t maxTransactions) {
           _shutdownWaitForIdle = false;
           _desiredProfile.mode = Mode::SINGLE_SHOT;
           _config.mode = Mode::SINGLE_SHOT;
-          _appliedProfile.mode = Mode::SINGLE_SHOT;
           if (_configurationStateBeforeOperation == ConfigurationState::VERIFIED &&
               !_hardwareConfigDirty) {
+            // Without this commit the snapshot stays the last verified record.
+            _appliedProfile.mode = Mode::SINGLE_SHOT;
             _configurationState = ConfigurationState::VERIFIED;
           } else {
             _configurationState = ConfigurationState::UNKNOWN;
@@ -1922,6 +1939,14 @@ Status ADS1115::writeConfig(uint16_t config) {
 
   // No range check is needed: every CONFIG field occupies its full encoding
   // space, so all 65536 bit patterns are legal register values on this part.
+  // The queue also depends on the thresholds, which this call does not write.
+  const Status usable = validateRetainedThresholds(
+      static_cast<ComparatorQueue>((config & cmd::MASK_COMP_QUE) >> cmd::BIT_COMP_QUE),
+      _config);
+  if (!usable.ok()) {
+    return usable;
+  }
+
   // PGA 110b/111b are datasheet aliases of 101b. Write the canonical encoding so
   // the typed cache matches hardware bit for bit and later masked readbacks do
   // not report a mismatch the driver caused itself.
@@ -1990,12 +2015,20 @@ Status ADS1115::setThresholds(int16_t low, int16_t high) {
     return Status::Error(Err::INVALID_PARAM, "High threshold must exceed low threshold");
   }
 
-  Status st = _writeRegister16Tracked(cmd::REG_LO_THRESH, static_cast<uint16_t>(low));
+  // A running comparator sees the pair between the two writes. Choose the order
+  // that keeps HI above LO, and stay in the ready pattern when leaving it.
+  const bool lowFirst =
+      low < _config.compThresholdHigh ||
+      (low >= 0 && isReadyThresholdPattern(_config.compThresholdLow,
+                                           _config.compThresholdHigh));
+  const uint8_t firstReg = lowFirst ? cmd::REG_LO_THRESH : cmd::REG_HI_THRESH;
+  const uint8_t secondReg = lowFirst ? cmd::REG_HI_THRESH : cmd::REG_LO_THRESH;
+  Status st = _writeRegister16Tracked(firstReg, static_cast<uint16_t>(lowFirst ? low : high));
   if (!st.ok()) {
     _markHardwareConfigDirtyIfClean(st);
     return st;
   }
-  st = _writeRegister16Tracked(cmd::REG_HI_THRESH, static_cast<uint16_t>(high));
+  st = _writeRegister16Tracked(secondReg, static_cast<uint16_t>(lowFirst ? high : low));
   if (!st.ok()) {
     _replaceHardwareConfigDirty(st);
     return st;
@@ -2022,22 +2055,17 @@ Status ADS1115::getThresholds(int16_t& low, int16_t& high) {
   if (!st.ok()) {
     return st;
   }
+  // Judge each word at once: a failed second read must not hide drift that the
+  // first read has already proven.
+  _noteObservedThreshold(lowReg, _config.compThresholdLow);
   st = readRegister16(cmd::REG_HI_THRESH, highReg);
   if (!st.ok()) {
     return st;
   }
+  _noteObservedThreshold(highReg, _config.compThresholdHigh);
 
   low = static_cast<int16_t>(lowReg);
   high = static_cast<int16_t>(highReg);
-  // Preserve an existing full-profile verification only when the observed
-  // thresholds still match that committed profile. A mismatch is useful
-  // diagnostic evidence that the hardware/cache contract is no longer known.
-  if (_configurationState == ConfigurationState::VERIFIED &&
-      (_hardwareConfigDirty ||
-       low != _appliedProfile.comparator.lowThreshold ||
-       high != _appliedProfile.comparator.highThreshold)) {
-    _configurationState = ConfigurationState::UNKNOWN;
-  }
   return Status::Ok();
 }
 
@@ -2119,6 +2147,10 @@ Status ADS1115::setComparatorQueue(ComparatorQueue queue) {
   }
   if (_singleShotMayBeActive()) {
     return _activeHardwareBusyStatus();
+  }
+  const Status usable = validateRetainedThresholds(queue, _config);
+  if (!usable.ok()) {
+    return usable;
   }
   const ComparatorQueue oldQueue = _config.compQueue;
   _config.compQueue = queue;
@@ -2672,6 +2704,13 @@ void ADS1115::_markHardwareConfigDirtyIfClean(const Status& st) {
     return;
   }
   _replaceHardwareConfigDirty(st);
+}
+
+void ADS1115::_noteObservedThreshold(uint16_t observed, int16_t expected) {
+  if (static_cast<int16_t>(observed) != expected) {
+    _markHardwareConfigDirtyIfClean(
+        Status::Error(Err::READBACK_MISMATCH, "Threshold drift observed", observed));
+  }
 }
 
 void ADS1115::_clearHardwareConfigDirty() {

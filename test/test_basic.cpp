@@ -55,6 +55,9 @@ struct FakeBus {
   bool modeledConversionActive = false;
   bool modeledStopAfterConversion = false;
   uint32_t modeledConversionCompleteMs = 0;
+  int16_t tracedLow[8] = {};
+  int16_t tracedHigh[8] = {};
+  uint8_t tracedPairs = 0;
 };
 
 static_assert(!std::is_copy_constructible<ADS1115::ADS1115>::value,
@@ -181,6 +184,11 @@ Status fakeWrite(uint8_t address, const uint8_t* data, size_t len, uint32_t time
         (bus->lastWriteValue & cmd::MASK_OS) == cmd::OS_BUSY) {
       bus->reg[cmd::REG_CONFIG] |= cmd::OS_IDLE;
     }
+  }
+  if (bus->lastWriteReg != cmd::REG_CONFIG && bus->tracedPairs < 8U) {
+    bus->tracedLow[bus->tracedPairs] = static_cast<int16_t>(bus->reg[cmd::REG_LO_THRESH]);
+    bus->tracedHigh[bus->tracedPairs] = static_cast<int16_t>(bus->reg[cmd::REG_HI_THRESH]);
+    bus->tracedPairs++;
   }
   return failThisWrite ? bus->failWriteStatus : bus->writeStatus;
 }
@@ -7346,6 +7354,233 @@ void test_direct_busy_readback_drift_requires_idle_recovery_before_further_conve
   }
 }
 
+// M1#1: the low word alone already proves drift when the high read fails.
+void test_threshold_drift_counts_when_the_second_read_fails() {
+  FakeBus bus;
+  ADS1115::ADS1115 dev;
+  TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+  const uint32_t generation = dev.configurationGeneration();
+  bus.reg[cmd::REG_LO_THRESH] = static_cast<uint16_t>(-123);
+  resetIoCounters(bus);
+  bus.failReadOnCall = 2U;
+  bus.failReadStatus = Status::Error(Err::I2C_TIMEOUT, "high read", -211);
+
+  int16_t low = 7;
+  int16_t high = 8;
+  const Status st = dev.getThresholds(low, high);
+  TEST_ASSERT_TRUE(st.is(Err::I2C_TIMEOUT));
+  TEST_ASSERT_EQUAL_INT32(-211, st.detail);
+  TEST_ASSERT_EQUAL_INT16(7, low);
+  TEST_ASSERT_EQUAL_INT16(8, high);
+  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(ConfigurationState::UNKNOWN),
+                          static_cast<uint8_t>(dev.configurationState()));
+  TEST_ASSERT_EQUAL_UINT32(generation, dev.configurationGeneration());
+  assertDirtyDiagnostic(dev, Err::READBACK_MISMATCH, 0xFF85);
+
+  OperationToken token;
+  const Status refused = dev.startRead(ChannelRequest{}, bus.nowMs, bus.nowMs + 500U, token);
+  TEST_ASSERT_TRUE(refused.is(Err::CONFIG_UNKNOWN));
+  assertNoIoSince(bus, 0U, 2U);
+
+  resetIoCounters(bus);
+  bus.modelConversionState = true;
+  dev._config.cooperativeYield = fakeYieldAdvanceMs;
+  TEST_ASSERT_TRUE(dev.recover().ok());
+  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(ConfigurationState::VERIFIED),
+                          static_cast<uint8_t>(dev.configurationState()));
+  TEST_ASSERT_FALSE(dev.hardwareConfigDirty());
+}
+
+// M1#7: observed drift must also reach the dirty diagnostic, per register.
+void test_threshold_drift_sets_the_dirty_diagnostic_for_each_register() {
+  const uint8_t regs[] = {cmd::REG_LO_THRESH, cmd::REG_HI_THRESH};
+  const uint16_t words[] = {0xFF85U, 0x01C8U};
+  for (uint8_t i = 0; i < 2U; ++i) {
+    FakeBus bus;
+    ADS1115::ADS1115 dev;
+    TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+    AppliedProfileSnapshot before;
+    TEST_ASSERT_TRUE(dev.getAppliedProfile(before).ok());
+    int16_t low = 0;
+    int16_t high = 0;
+    TEST_ASSERT_TRUE(dev.getThresholds(low, high).ok());
+    TEST_ASSERT_FALSE(dev.hardwareConfigDirty());
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(ConfigurationState::VERIFIED),
+                            static_cast<uint8_t>(dev.configurationState()));
+
+    bus.reg[regs[i]] = words[i];
+    TEST_ASSERT_TRUE(dev.getThresholds(low, high).ok());
+    TEST_ASSERT_EQUAL_INT16(static_cast<int16_t>(words[i]), i == 0U ? low : high);
+    assertDirtyDiagnostic(dev, Err::READBACK_MISMATCH, words[i]);
+    SettingsSnapshot snapshot;
+    TEST_ASSERT_TRUE(dev.getSettings(snapshot).ok());
+    TEST_ASSERT_EQUAL_HEX8(0x48, snapshot.hardwareConfigDirtyAddress);
+    TEST_ASSERT_TRUE(dev.isHardwareConfigUncertain());
+    AppliedProfileSnapshot after;
+    TEST_ASSERT_TRUE(dev.getAppliedProfile(after).ok());
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(ConfigurationState::UNKNOWN),
+                            static_cast<uint8_t>(after.state));
+    TEST_ASSERT_EQUAL_UINT32(before.generation, after.generation);
+    assertDeviceProfilesEqual(before.profile, after.profile);
+    assertDeviceProfilesEqual(before.profile, dev._desiredProfile);
+
+    // The first evidence stays when the other register drifts later.
+    bus.reg[regs[1U - i]] = words[1U - i];
+    TEST_ASSERT_TRUE(dev.getThresholds(low, high).ok());
+    assertDirtyDiagnostic(dev, Err::READBACK_MISMATCH, words[i]);
+  }
+}
+
+static void beginWithThresholds(ADS1115::ADS1115& dev, FakeBus& bus, int16_t low,
+                                int16_t high, ComparatorQueue queue) {
+  Config cfg = makeConfig(bus);
+  cfg.compThresholdLow = low;
+  cfg.compThresholdHigh = high;
+  cfg.compQueue = queue;
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(ConfigurationState::VERIFIED),
+                          static_cast<uint8_t>(dev.configurationState()));
+  resetIoCounters(bus);
+  bus.tracedPairs = 0U;
+}
+
+// M1#2: enabling the queue must not turn a harmless disabled pair into an invalid
+// comparator setup that recover() would verify later.
+void test_queue_enable_refuses_unusable_retained_thresholds() {
+  const int16_t invalid[][2] = {{10, 10}, {20, 10}, {5, 0}, {-10, -20}, {-5, -10}};
+  for (const auto& pair : invalid) {
+    for (uint8_t path = 0; path < 2U; ++path) {
+      FakeBus bus;
+      ADS1115::ADS1115 dev;
+      beginWithThresholds(dev, bus, pair[0], pair[1], ComparatorQueue::DISABLE);
+      const uint32_t generation = dev.configurationGeneration();
+      const DeviceProfile desired = dev._desiredProfile;
+      const Status st = path == 0U ? dev.setComparatorQueue(ComparatorQueue::ASSERT_1)
+                                   : dev.writeConfig(0x4580U);
+      TEST_ASSERT_TRUE(st.is(Err::INVALID_CONFIG));
+      assertNoIoSince(bus, 0U, 0U);
+      TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(ComparatorQueue::DISABLE),
+                              static_cast<uint8_t>(dev.getComparatorQueue()));
+      TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(ConfigurationState::VERIFIED),
+                              static_cast<uint8_t>(dev.configurationState()));
+      TEST_ASSERT_EQUAL_UINT32(generation, dev.configurationGeneration());
+      assertDeviceProfilesEqual(desired, dev._desiredProfile);
+      TEST_ASSERT_EQUAL_UINT8(0U, dev.consecutiveFailures());
+
+      // Disabling stays possible with any pair.
+      TEST_ASSERT_TRUE((path == 0U ? dev.setComparatorQueue(ComparatorQueue::DISABLE)
+                                   : dev.writeConfig(0x4583U)).ok());
+      TEST_ASSERT_EQUAL_UINT32(1U, bus.writeCalls);
+    }
+  }
+}
+
+void test_queue_enable_accepts_ordered_and_ready_thresholds() {
+  const int16_t valid[][2] = {{0, -32768}, {32767, -1}, {-5, 5}, {9, 10}, {-20, -10},
+                              {-32768, 32767}, {-1, 0}};
+  for (const auto& pair : valid) {
+    for (uint8_t path = 0; path < 2U; ++path) {
+      FakeBus bus;
+      ADS1115::ADS1115 dev;
+      beginWithThresholds(dev, bus, pair[0], pair[1], ComparatorQueue::DISABLE);
+      TEST_ASSERT_TRUE((path == 0U ? dev.setComparatorQueue(ComparatorQueue::ASSERT_4)
+                                   : dev.writeConfig(0x4582U)).ok());
+      TEST_ASSERT_EQUAL_HEX16(0x0002U, bus.reg[cmd::REG_CONFIG] & cmd::MASK_COMP_QUE);
+      TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(ComparatorQueue::ASSERT_4),
+                              static_cast<uint8_t>(dev.getComparatorQueue()));
+    }
+  }
+}
+
+// M1#3: with the comparator running, the pair between the two writes must keep
+// HI above LO. Only a pair that leaves the ready pattern may stay in it.
+void test_threshold_update_order_never_exposes_an_unusable_pair() {
+  struct Case { int16_t oldLow, oldHigh, low, high; };
+  const Case cases[] = {
+      {-100, 100, 200, 300},     {-100, 100, 100, 200},   {-100, 100, 99, 200},
+      {200, 300, -100, 100},     {200, 300, 100, 200},    {200, 300, 250, 260},
+      {-200, -100, 100, 200},    {-200, -100, -100, 5},   {-200, -100, 0, 1},
+      {-300, -200, -400, -350},  {-32768, 32767, 1, 2},   {1, 2, -32768, 32767},
+      {0, -32768, 10, 20},       {0, -32768, -200, 100},  {0, -32768, -200, -100},
+      {32767, -1, 0, 20},        {32767, -1, -100, 100},  {32767, -1, -100, -50}};
+  for (const Case& c : cases) {
+    const bool leavesReady = c.oldLow >= 0 && c.oldHigh < 0;
+    for (uint8_t failedWrite = 0; failedWrite <= 2U; ++failedWrite) {
+      for (uint8_t applied = 0; applied < 2U; ++applied) {
+        if (failedWrite == 0U && applied != 0U) {
+          continue;
+        }
+        FakeBus bus;
+        ADS1115::ADS1115 dev;
+        beginWithThresholds(dev, bus, c.oldLow, c.oldHigh, ComparatorQueue::ASSERT_1);
+        bus.failWriteOnCall = failedWrite;
+        bus.applyFailedWrite = applied != 0U;
+        bus.failWriteStatus = Status::Error(Err::I2C_TIMEOUT, "threshold", -77);
+        const Status st = dev.setThresholds(c.low, c.high);
+        for (uint8_t i = 0; i < bus.tracedPairs; ++i) {
+          const bool ordered = bus.tracedHigh[i] > bus.tracedLow[i];
+          const bool ready = bus.tracedLow[i] >= 0 && bus.tracedHigh[i] < 0;
+          TEST_ASSERT_TRUE(ordered || (leavesReady && ready));
+        }
+        if (failedWrite == 0U) {
+          TEST_ASSERT_TRUE(st.ok());
+          TEST_ASSERT_EQUAL_UINT8(2U, bus.tracedPairs);
+          TEST_ASSERT_EQUAL_INT16(c.low, bus.tracedLow[1]);
+          TEST_ASSERT_EQUAL_INT16(c.high, bus.tracedHigh[1]);
+          TEST_ASSERT_EQUAL_INT16(c.low, dev.getConfig().compThresholdLow);
+          TEST_ASSERT_EQUAL_INT16(c.high, dev.getConfig().compThresholdHigh);
+        } else {
+          TEST_ASSERT_TRUE(st.is(Err::I2C_TIMEOUT));
+          TEST_ASSERT_EQUAL_UINT32(failedWrite, bus.writeCalls);
+          TEST_ASSERT_EQUAL_INT16(c.oldLow, dev.getConfig().compThresholdLow);
+          TEST_ASSERT_EQUAL_INT16(c.oldHigh, dev.getConfig().compThresholdHigh);
+          assertDirtyDiagnostic(dev, Err::I2C_TIMEOUT, -77);
+        }
+      }
+    }
+  }
+}
+
+// M1#6: a shutdown without a verified commit must not edit the last record.
+void test_untrusted_shutdown_keeps_the_last_verified_record() {
+  FakeBus bus;
+  bus.modelConversionState = true;
+  bus.nowMs = 100U;
+  ADS1115::ADS1115 dev;
+  Config cfg = makeConfig(bus);
+  cfg.mode = Mode::CONTINUOUS;
+  cfg.cooperativeYield = fakeYieldAdvanceMs;
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  AppliedProfileSnapshot before;
+  TEST_ASSERT_TRUE(dev.getAppliedProfile(before).ok());
+  TEST_ASSERT_TRUE(dev.setGain(Gain::FSR_1_024V).ok());
+
+  OperationToken token;
+  TEST_ASSERT_TRUE(dev.startShutdown(bus.nowMs, bus.nowMs + 1000U, token).inProgress());
+  OperationResult result = finishModeledOwnerOperation(dev, bus, token);
+  TEST_ASSERT_TRUE(result.status.ok());
+  AppliedProfileSnapshot after;
+  TEST_ASSERT_TRUE(dev.getAppliedProfile(after).ok());
+  assertDeviceProfilesEqual(before.profile, after.profile);
+  TEST_ASSERT_EQUAL_UINT32(before.generation, after.generation);
+  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(ConfigurationState::UNKNOWN),
+                          static_cast<uint8_t>(after.state));
+  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Mode::SINGLE_SHOT),
+                          static_cast<uint8_t>(dev.getMode()));
+  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Gain::FSR_1_024V),
+                          static_cast<uint8_t>(dev.getGain()));
+
+  TEST_ASSERT_TRUE(dev.startRecover(bus.nowMs, bus.nowMs + 1000U, token).inProgress());
+  result = finishModeledOwnerOperation(dev, bus, token);
+  TEST_ASSERT_TRUE(result.status.ok());
+  TEST_ASSERT_TRUE(dev.getAppliedProfile(after).ok());
+  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Mode::SINGLE_SHOT),
+                          static_cast<uint8_t>(after.profile.mode));
+  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Gain::FSR_1_024V),
+                          static_cast<uint8_t>(after.profile.defaultGain));
+  TEST_ASSERT_EQUAL_UINT32(before.generation + 1U, after.generation);
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_example_bus_clear_releases_lines_and_bounds_stuck_clock);
@@ -7580,5 +7815,11 @@ int main() {
   RUN_TEST(test_synchronous_shutdown_stalled_clock_requires_owner_reconciliation);
   RUN_TEST(test_raw_write_address_nack_does_not_dirty_clean_state);
   RUN_TEST(test_owner_apply_deadline_reports_timed_out_job_state);
+  RUN_TEST(test_threshold_drift_counts_when_the_second_read_fails);
+  RUN_TEST(test_threshold_drift_sets_the_dirty_diagnostic_for_each_register);
+  RUN_TEST(test_queue_enable_refuses_unusable_retained_thresholds);
+  RUN_TEST(test_queue_enable_accepts_ordered_and_ready_thresholds);
+  RUN_TEST(test_threshold_update_order_never_exposes_an_unusable_pair);
+  RUN_TEST(test_untrusted_shutdown_keeps_the_last_verified_record);
   return UNITY_END();
 }

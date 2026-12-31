@@ -10,6 +10,17 @@ Dates follow the [published GitHub releases](https://github.com/janhavelka/ADS11
 
 ### Fixed
 
+- `getThresholds()` now treats a mismatching low word as drift even when the
+  high read then fails. Observed drift also sets `hardwareConfigDirty()` with
+  `READBACK_MISMATCH` and the observed word.
+- `setComparatorQueue()` and `writeConfig()` refuse to enable the comparator
+  with retained thresholds that are neither ordered nor the conversion-ready
+  pattern. They return `INVALID_CONFIG` without bus access. Before, a later
+  recovery could verify such a setup.
+- `setThresholds()` chooses the write order from the cached pair, so a running
+  comparator no longer sees a high threshold at or below the low one.
+- A shutdown from `UNKNOWN` trust no longer edits the retained last verified
+  profile record.
 - Continuous readiness now accounts for a slower conversion still running
   across rate changes, repeated CONFIG updates and early register reads.
   An interrupted shutdown or replay can no longer report fresh samples
