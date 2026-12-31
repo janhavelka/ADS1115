@@ -18,6 +18,9 @@ fixed command buffers, an external bus context, timeout propagation, and
 conservative `esp_err_t` mapping. It does not include a shared-bus mutex or
 system-wide retry/recovery policy.
 
+The component manifest requires ESP-IDF 5.5.5 or newer, and CI builds the native
+example with that version. The sources contain no version switch.
+
 ## Production Adapter Responsibilities
 
 The application must provide:

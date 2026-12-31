@@ -73,6 +73,8 @@ Dates follow the [published GitHub releases](https://github.com/janhavelka/ADS11
 
 ### Changed
 
+- The ESP-IDF component now requires ESP-IDF 5.5.5 or newer, before 5.0. The
+  native CI build moved from 5.3.5 to 5.5.5 for both targets.
 - PlatformIO now applies Git metadata and optional `SOURCE_DATE_EPOCH` time
   to project sources only, avoiding unnecessary framework rebuilds.
 - The driver reuses its bound transport settings and candidate thresholds.

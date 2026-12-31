@@ -89,10 +89,11 @@ lib_deps =
   https://github.com/janhavelka/ADS1115.git#cbb0f6ed43f90fc3bb79a7101512dbbfb3d72b14
 ```
 
-For ESP-IDF, place the repository under the application's `components/`
-directory and pin the same revision, for example with a Git submodule.
-The native component example is under `examples/esp_idf/basic`. A source-vendored
-installation must preserve both `include/ADS1115/` and `src/`.
+The ESP-IDF component needs ESP-IDF 5.5.5 or newer. Place the repository under
+the application's `components/` directory and pin the same revision, for example
+with a Git submodule. The native component example is under
+`examples/esp_idf/basic`. A source-vendored installation must preserve both
+`include/ADS1115/` and `src/`.
 
 ## Transport Adapter Contract
 
@@ -587,8 +588,8 @@ the short `%SystemDrive%\.pio-ads1115` path so another project pinned to an
 older pioarduino release cannot replace this project's framework or toolchain
 packages and legacy Win32 extraction does not exceed `MAX_PATH`. Callers may
 explicitly override `PLATFORMIO_CORE_DIR`; pioarduino `55.03.311` requires
-PlatformIO Core 6.1.19 or newer. The native ESP-IDF CI build is a separate
-compatibility baseline pinned to ESP-IDF `v5.3.5`. CI action revisions, runner
+PlatformIO Core 6.1.19 or newer. The native ESP-IDF CI build is pinned to
+ESP-IDF `v5.5.5`, the lowest supported version. CI action revisions, runner
 images, Doxygen, and the host compiler still vary over time; builds are not
 claimed bit-reproducible. Generated core-header metadata uses deterministic
 `"unknown"` fallbacks; PlatformIO supplies UTC date/time only when
