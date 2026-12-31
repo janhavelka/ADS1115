@@ -104,8 +104,9 @@ They can use a clockless idle fast path, but a required timed wait without
 `Config::nowMs` returns `INVALID_CONFIG` with work still active. A stopped clock
 returns `CLOCK_STALLED`; a transport failure may similarly leave reconciliation
 pending. Resume the active token through advancing owner `poll()` time in its
-original domain (zero at start when no clock hook was supplied), and consume
-the result before scheduling new work.
+original domain, and consume the result before scheduling new work. Without a
+clock hook `begin()` starts at zero, the other calls at the newest time given to
+`service()`, `tick()`, `poll()` or a start call.
 
 ## ESP-IDF Error Mapping Limits
 

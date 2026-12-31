@@ -605,6 +605,7 @@ PollResult ADS1115::poll(uint32_t nowMs, uint8_t maxTransactions) {
   if (!_bound) {
     return _pollResult(Status::Error(Err::NOT_INITIALIZED, "Driver not bound"), 0);
   }
+  _noteReading(nowMs);
   if (!_jobActive) {
     if (_terminalResultAvailable) {
       return _pollResult(_terminalResult.status, 0);
@@ -612,7 +613,6 @@ PollResult ADS1115::poll(uint32_t nowMs, uint8_t maxTransactions) {
     return _pollResult(Status::Ok(), 0);
   }
 
-  _noteReading(nowMs);
   uint8_t budget = _instructionBudget(maxTransactions);
   uint8_t used = 0;
 
@@ -650,15 +650,18 @@ PollResult ADS1115::poll(uint32_t nowMs, uint8_t maxTransactions) {
           _configurationState = _configurationStateBeforeOperation;
           return _finishOperation(st, OperationState::FAILED, used);
         }
-        if (_configurationStateBeforeOperation == ConfigurationState::VERIFIED &&
-            ((configReg ^ _buildConfigRegisterFor(_appliedProfile, _appliedProfile.defaultMux,
-                                                  _appliedProfile.defaultGain)) &
-             kConfigReadbackMask) != 0U) {
+        const bool wasVerified =
+            _configurationStateBeforeOperation == ConfigurationState::VERIFIED;
+        const bool matches = _configMatches(
+            configReg, wasVerified ? _buildConfigRegisterFor(_appliedProfile,
+                                                             _appliedProfile.defaultMux,
+                                                             _appliedProfile.defaultGain)
+                                   : _buildConfigRegister());
+        if (wasVerified && !matches) {
           // The chip lost the verified profile, perhaps in a reset. An early end
           // of this operation must not return to the old trust.
           _replaceHardwareConfigDirty(Status::Error(
               Err::READBACK_MISMATCH, "Config drift observed", configReg));
-          _thresholdsTrusted = false;
           _configurationStateBeforeOperation = ConfigurationState::UNKNOWN;
           _configurationState = ConfigurationState::APPLYING;
         }
@@ -933,8 +936,7 @@ PollResult ADS1115::poll(uint32_t nowMs, uint8_t maxTransactions) {
         if (!st.ok()) {
           return _abandonConversion(st, OperationState::FAILED, used);
         }
-        if ((configReg & kConfigReadbackMask) !=
-            (_jobConfigRegister & kConfigReadbackMask)) {
+        if (!_configMatches(configReg, _jobConfigRegister)) {
           st = Status::Error(Err::READBACK_MISMATCH,
                              "Read profile mismatch", configReg);
           _requireConversionReconciliation();
@@ -1669,8 +1671,7 @@ Status ADS1115::_readConversionReadyAt(uint32_t nowMs, bool& ready) {
     return st;
   }
 
-  if ((configReg & kConfigReadbackMask) !=
-      (_buildConfigRegister() & kConfigReadbackMask)) {
+  if (!_configMatches(configReg, _buildConfigRegister())) {
     const Status mismatch = Status::Error(Err::READBACK_MISMATCH,
                                           "Config changed during conversion", configReg);
     _replaceHardwareConfigDirty(mismatch);
@@ -2885,17 +2886,21 @@ Status ADS1115::_verifyJobReadback(uint8_t reg, uint16_t expected, const char* m
     *observedOut = observed;
   }
 
-  uint16_t expectedComparable = expected;
-  uint16_t observedComparable = observed;
-  if (reg == cmd::REG_CONFIG) {
-    expectedComparable &= kConfigReadbackMask;
-    observedComparable &= kConfigReadbackMask;
-  }
-  if (observedComparable != expectedComparable) {
+  if (reg == cmd::REG_CONFIG ? !_configMatches(observed, expected) : observed != expected) {
     return Status::Error(Err::READBACK_MISMATCH, message,
                          static_cast<int32_t>(observed));
   }
   return Status::Ok();
+}
+
+// Compares the writable fields. A chip with other settings may have restarted, and
+// then its thresholds are lost too.
+bool ADS1115::_configMatches(uint16_t observed, uint16_t expected) {
+  if (((observed ^ expected) & kConfigReadbackMask) == 0U) {
+    return true;
+  }
+  _thresholdsTrusted = false;
+  return false;
 }
 
 void ADS1115::_replaceHardwareConfigDirty(const Status& st) {

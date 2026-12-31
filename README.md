@@ -293,6 +293,9 @@ monotonic time domain used at start. Deadlines must be in the future by at most
 domain when forwarding an active operation to `poll()`. The caller's clock
 must advance for timed waits to complete; each asynchronous poll remains
 bounded even if the caller supplies the same timestamp repeatedly.
+Use a counter that never goes back, such as the time since start, not the time
+of day. After a step back of up to 60 s, waits and time limits stand still until
+the clock has passed its old reading. After a larger step they can end at once.
 
 When a poll budget allows multiple callbacks, `nowMs` is sampled only at the
 poll boundary and the remaining timeout is divided conservatively between the
@@ -412,11 +415,16 @@ changes.
 The comparator never runs with a pair that is not proven to be usable
 (TI SBAS444E §8.1.4). A profile replay switches an enabled output off, writes and
 reads back both thresholds, and turns the output on with the last write, so
-ALERT/RDY is released for the time of five transfers. After a cancelled or
-failed replay the output stays off. While the thresholds are unproven, typed
-calls that would write an enabled comparator answer `CONFIG_UNKNOWN` without bus
-access and a shutdown switches the output off. `disableComparator()`, recovery and
-raw register access always work.
+ALERT/RDY is released for the time of five transfers, plus the idle wait if the
+chip has to be stopped first. If a replay ends between the first and the last of
+these writes, the output stays off.
+
+While the thresholds are unproven, typed calls that would write an enabled
+comparator answer `CONFIG_UNKNOWN` without bus access and a shutdown switches the
+output off. `disableComparator()` and raw writes do not need proven thresholds.
+While the conversion state is uncertain, for example after
+`invalidateDeviceState()`, every direct register write answers `BUSY`. Recovery,
+an apply and a shutdown work in both states.
 
 For conversion-ready mode the ADS1115 requires only low-threshold bit 15 clear,
 high-threshold bit 15 set, and an enabled comparator queue. Mode, latch,
@@ -468,13 +476,21 @@ clears the dirty state.
 
 Call `invalidateDeviceState()` when the application knows that the chip may have
 lost its settings: after a brown-out or power cycle of its supply, or after
-another driver or bus user sent a general call reset. The driver cannot see such a restart
-by itself, a restarted chip still answers with its reset values. The call sends
-nothing. Typed reads and direct starts are refused until a successful recovery
-or apply, also after a shutdown in between. When a recovery finds other settings
-than the verified ones, the trust stays `UNKNOWN` until a complete replay, even if
-it is cancelled at once. A driver object that was bound after a restart of the host knows
-nothing about the chip until `begin()` or `startInitialize()` succeeds.
+another driver or bus user sent a general call reset. The driver cannot see such a
+restart by itself, a restarted chip still answers with its reset values. Even a
+replay can end with `OK` when the chip restarts during its last transfers, and a
+typed read does not show the loss, because it writes CONFIG again. An enabled
+comparator then has the reset thresholds and never signals. If you depend on it,
+call `getThresholds()` after a replay and from time to time: other values than the
+wanted ones make the state `UNKNOWN`.
+
+`invalidateDeviceState()` sends nothing. During an operation it answers `BUSY`:
+finish or cancel the operation, call it again, then recover. Typed reads and
+direct starts are refused until a successful recovery or apply, also after a
+shutdown in between. When a recovery finds other settings than the verified ones,
+the trust stays `UNKNOWN` until a complete replay, even if it is cancelled at
+once. A driver object that was bound after a restart of the host knows nothing
+about the chip until `begin()` or `startInitialize()` succeeds.
 
 ## Migrating From 1.x And Advanced Diagnostics
 

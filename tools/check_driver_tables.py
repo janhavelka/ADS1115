@@ -151,8 +151,11 @@ def check_definitions(header_code: str) -> int:
     code = header_code + without_comments(read("include/ADS1115/Config.h"))
     code = re.sub(r"\{[^{}]*\}", "{}", code)  # An inline body is no declaration.
     declared = collections.Counter(DECLARATION_RE.findall(code))
-    defined = collections.Counter(DEFINITION_RE.findall(
-        without_comments(read("src/ADS1115.cpp"))))
+    # Local helpers of the unnamed namespace can have the name of a public call.
+    source = read("src/ADS1115.cpp").split("\n} // namespace\n", 1)
+    if len(source) != 2:
+        fail("the end of the unnamed namespace was not found")
+    defined = collections.Counter(DEFINITION_RE.findall(without_comments(source[1])))
     if not declared or declared - defined:
         fail(f"declared without a definition: {sorted(declared - defined)}")
     return sum(declared.values())
@@ -199,6 +202,8 @@ def main() -> int:
         must_find("README.md", r"`rawToVoltage\(\)`", "`noSuchCall()`", "['noSuchCall']")
         must_find(source, r"^Status ADS1115::readAlertResponse\(", "Status ADS1115::other(",
                   "definition: ['readAlertResponse']")
+        must_find(source, r"^bool ADS1115::isAlertRdyPinConfigured\(", "bool ADS1115::other(",
+                  "definition: ['isAlertRdyPinConfigured']")
         must_find(source, r"^Status ADS1115::startConversion\(\)", "Status ADS1115::other()",
                   "definition: ['startConversion']")
     except CheckFailed as error:

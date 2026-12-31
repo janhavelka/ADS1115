@@ -384,8 +384,9 @@ public:
   /// the start counts as no time passed. The first poll may come at most 49.7
   /// days minus 60 s after the start, later the 32-bit time repeats.
   /// A conversion or quiet interval begins with the first reading after the
-  /// transfer. A reading older than one that a start call, poll() or service()
-  /// already had begins no interval, because it can come from before the transfer.
+  /// transfer. A reading older than one that an accepted start call, poll() or
+  /// service() already had begins no interval, because it can come from before the
+  /// transfer.
   /// @param nowMs Current time in the operation's original time domain.
   /// @param maxTransactions Callback budget, clamped to three and to the whole
   ///        milliseconds remaining before the deadline; zero is bus-silent.
@@ -471,6 +472,7 @@ public:
   /// INVALID_CONFIG and requires explicit owner poll() reconciliation.
   /// Otherwise performs one CONFIG write and one or more bounded readiness
   /// readbacks; Config::cooperativeYield is called between timed polls.
+  /// Without the hook the operation starts at the time described for recover().
   /// Longest time: 3 * i2cTimeoutMs + 160 ms with a 1-ms clock step, plus 140 ms
   /// quiet interval after a failure and the longest time of one transfer.
   /// @return Final shutdown status or a bounded config/timeout/stalled-clock
@@ -534,7 +536,10 @@ public:
   /// Config::nowMs is needed for timed waits; its absence returns INVALID_CONFIG
   /// with an active operation, and a stopped clock returns CLOCK_STALLED.
   /// Continue unfinished work with advancing owner poll() time in the original
-  /// domain and consume activeOperationToken(), as described by begin().
+  /// domain and consume activeOperationToken(), as described by begin(). Without
+  /// Config::nowMs this operation starts at the newest time given to an accepted
+  /// start call, poll(), service() or tick(), not at zero: call service(now)
+  /// directly before it and continue with the same clock.
   /// Success ends in VERIFIED with the desired mode, so a continuous profile
   /// converts again. The longest time is that of begin().
   /// @return OK after verified replay; NOT_INITIALIZED when unbound; BUSY for
@@ -550,7 +555,8 @@ public:
   /// reads and direct starts, also with setMode() or writeConfig(), are refused
   /// until recover(), startRecover() or an apply succeeds. A shutdown proves only
   /// an idle chip and does not end this. The desired profile, counters and an
-  /// unread result stay.
+  /// unread result stay. A restart during an operation can stay unseen: call this
+  /// after the operation and recover.
   /// @return OK; NOT_INITIALIZED when unbound; BUSY during an active operation.
   Status invalidateDeviceState();
 
@@ -982,8 +988,11 @@ public:
   /// failed or raw threshold write, observed drift, invalidateDeviceState(),
   /// generalCallReset() or an apply that ended early. Until a recovery, an apply or
   /// a complete setThresholds(), every typed write with an enabled comparator then
-  /// answers CONFIG_UNKNOWN. disableComparator() always works and allows new
-  /// thresholds in any order.
+  /// answers CONFIG_UNKNOWN. disableComparator() needs no proven thresholds and
+  /// then allows new ones in any order. It answers BUSY while the conversion state
+  /// is uncertain, and CONFIG_UNKNOWN in continuous mode while a lost device state
+  /// needs a recovery. startShutdown() switches an unproven output off in both
+  /// cases.
   /// Transaction count: two threshold writes.
   /// @param low Low threshold raw code.
   /// @param high High threshold raw code.
@@ -1036,7 +1045,8 @@ public:
 
   /// Set comparator queue depth or disable comparator.
   /// Enabling the queue needs retained thresholds with HI above LO, or the
-  /// conversion-ready pattern (LO >= 0, HI < 0). Disabling always works.
+  /// conversion-ready pattern (LO >= 0, HI < 0). Disabling needs no proven
+  /// thresholds, see setThresholds() for its limits.
   /// Success promotes the desired profile and sets trust UNKNOWN; complete a
   /// verified apply/recover before the next typed owner read.
   /// Transaction count: one CONFIG write.
@@ -1127,6 +1137,7 @@ private:
   Status _writeConfigOnly(uint32_t previousPeriodMs = 0);
   void _loseDeviceState(const Status& cause);
   void _requireConversionReconciliation();
+  bool _configMatches(uint16_t observed, uint16_t expected);
   void _replaceHardwareConfigDirty(const Status& st);
   void _markHardwareConfigDirtyIfClean(const Status& st);
   void _noteObservedThreshold(uint16_t observed, int16_t expected);

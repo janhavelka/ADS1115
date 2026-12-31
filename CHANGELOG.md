@@ -24,11 +24,14 @@ Dates follow the [published GitHub releases](https://github.com/janhavelka/ADS11
 - No apply, recovery or shutdown leaves an enabled comparator with thresholds that
   are not proven, also when it is cancelled, expires or fails. The profile replay
   switches an enabled comparator off first, which is one more transfer, and reads
-  both thresholds back before the last CONFIG write turns it on.
-- After a failed, raw or partial threshold write, `setThresholds()`,
-  `setComparatorQueue()`, `writeConfig()`, the CONFIG setters and direct starts
-  answer `CONFIG_UNKNOWN` without bus access if they would leave the comparator on.
-  `disableComparator()`, recovery and raw access still work.
+  both thresholds back before the last CONFIG write turns it on. The replay no
+  longer notices a restart of the chip between that readback and this write, see
+  `getThresholds()`.
+- After a failed, raw or partial threshold write or a CONFIG readback that shows
+  other settings, `setThresholds()`, `setComparatorQueue()`, `writeConfig()`, the
+  CONFIG setters and direct starts answer `CONFIG_UNKNOWN` without bus access if
+  they would leave the comparator on. `disableComparator()` and raw access need no
+  proven thresholds.
 - A shutdown from `UNKNOWN` trust no longer edits the retained last verified
   profile record.
 - `readBlocking()` and `shutdown()` keep the first failure when the clock also
@@ -62,7 +65,8 @@ Dates follow the [published GitHub releases](https://github.com/janhavelka/ADS11
   ready" for ever. Recovery is then required. This also holds after a failed read
   of the value, and a new start is then refused while the chip reports busy.
 - A clock reading older than one the driver already had no longer starts a
-  conversion wait or quiet interval, so such a wait cannot end too early.
+  conversion wait or quiet interval, so such a wait cannot end too early. An idle
+  `poll()` now counts as a reading too.
 - An owner read whose start was confirmed but whose CONFIG check failed or whose
   clock stopped now records the reason in `hardwareConfigDirtyError()`.
 - A recovery that finds other settings than the verified ones, for example after

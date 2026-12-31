@@ -10701,6 +10701,15 @@ void test_older_reading_moves_no_running_wait() {
   TEST_ASSERT_TRUE(clockless.service(1025U).ok());
   TEST_ASSERT_TRUE(clockless.readRaw(raw).ok());
 
+  // An idle poll() hands over a reading too, so the older one starts no settling.
+  TEST_ASSERT_TRUE(clockless.poll(6000U).done);
+  TEST_ASSERT_TRUE(clockless.setGain(Gain::FSR_2_048V).ok());
+  TEST_ASSERT_TRUE(clockless.service(5975U).ok());
+  TEST_ASSERT_TRUE(clockless.service(6000U).ok());
+  TEST_ASSERT_TRUE(clockless.readRaw(raw).is(Err::CONVERSION_NOT_READY));
+  TEST_ASSERT_TRUE(clockless.service(6020U).ok());
+  TEST_ASSERT_TRUE(clockless.readRaw(raw).ok());
+
   // A synchronous call without a clock forgets no reading and adds none.
   FakeBus idle;
   ADS1115::ADS1115 single;
@@ -10817,6 +10826,71 @@ void test_early_end_after_seen_drift_never_restores_the_trust() {
           assertTrust(dev, ConfigurationState::VERIFIED);
           TEST_ASSERT_TRUE(cacheMatchesChip(dev, bus));
         }
+      }
+    }
+  }
+}
+
+// Whatever reads another CONFIG word than the known one: the chip may have
+// restarted, so its thresholds count as lost until a replay. These are the four
+// places that compare CONFIG.
+void test_seen_config_mismatch_ends_the_threshold_trust() {
+  enum Seen : uint8_t { BY_PROBE, BY_SHUTDOWN, BY_READ, BY_READINESS, PLACES };
+  const ComparatorCase pairs[] = {{-20, 20, ComparatorQueue::ASSERT_1},
+                                  {0, -32768, ComparatorQueue::ASSERT_1}};
+  for (uint8_t place = 0; place < PLACES; ++place) {
+    for (const ComparatorCase& pair : pairs) {
+      for (uint8_t restarted = 0; restarted < 2U; ++restarted) {
+        FakeBus bus;
+        ADS1115::ADS1115 dev;
+        initializeComparator(dev, bus, pair);
+        bus.modelConversionState = false;
+        OperationToken token;
+        const uint32_t limitMs = bus.nowMs + 1000U;
+        if (place == BY_PROBE) {
+          TEST_ASSERT_TRUE(dev.setGain(Gain::FSR_1_024V).ok());  // UNKNOWN, not VERIFIED.
+          TEST_ASSERT_TRUE(dev.startRecover(bus.nowMs, limitMs, token).inProgress());
+        } else if (place == BY_SHUTDOWN) {
+          TEST_ASSERT_TRUE(dev.startShutdown(bus.nowMs, limitMs, token).inProgress());
+          TEST_ASSERT_FALSE(dev.poll(bus.nowMs, 1U).done);
+        } else if (place == BY_READ) {
+          TEST_ASSERT_TRUE(
+              dev.startRead(ChannelRequest{}, bus.nowMs, limitMs, token).inProgress());
+          TEST_ASSERT_FALSE(dev.poll(bus.nowMs, 1U).done);
+        } else {
+          TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+          TEST_ASSERT_TRUE(dev.service(bus.nowMs).ok());
+          bus.nowMs += 200U;
+        }
+        if (restarted != 0U) {
+          bus.reg[cmd::REG_CONFIG] = 0x8583U;
+          bus.reg[cmd::REG_LO_THRESH] = 0x8000U;
+          bus.reg[cmd::REG_HI_THRESH] = 0x7FFFU;
+        }
+        const Err expected = restarted != 0U ? Err::READBACK_MISMATCH : Err::OK;
+        if (place == BY_READINESS) {
+          TEST_ASSERT_TRUE(dev.service(bus.nowMs).is(expected));
+        } else {
+          if (place == BY_PROBE) {
+            TEST_ASSERT_FALSE(dev.poll(bus.nowMs, 1U).done);
+            (void)dev.cancelActiveOperation();
+          }
+          TEST_ASSERT_TRUE(
+              finishOwner(dev, bus, token).status.is(place == BY_PROBE ? Err::CANCELLED : expected));
+        }
+        const uint32_t transfers = bus.transfers;
+        if (place == BY_PROBE) {
+          TEST_ASSERT_TRUE(dev.startConversion().is(restarted != 0U ? Err::CONFIG_UNKNOWN
+                                                                    : Err::IN_PROGRESS));
+          TEST_ASSERT_EQUAL_UINT32(transfers + (restarted != 0U ? 0U : 1U), bus.transfers);
+          continue;
+        }
+        TEST_ASSERT_TRUE(dev.startShutdown(bus.nowMs, bus.nowMs + 1000U, token).inProgress());
+        TEST_ASSERT_TRUE(finishOwner(dev, bus, token).status.ok());
+        TEST_ASSERT_EQUAL_HEX16(restarted != 0U ? 0x0003U : 0x0000U,
+                                bus.reg[cmd::REG_CONFIG] & cmd::MASK_COMP_QUE);
+        TEST_ASSERT_TRUE(dev.startConversion().is(restarted != 0U ? Err::CONFIG_UNKNOWN
+                                                                  : Err::IN_PROGRESS));
       }
     }
   }
@@ -11262,6 +11336,7 @@ int main() {
   RUN_TEST(test_older_reading_starts_no_wait);
   RUN_TEST(test_older_reading_moves_no_running_wait);
   RUN_TEST(test_early_end_after_seen_drift_never_restores_the_trust);
+  RUN_TEST(test_seen_config_mismatch_ends_the_threshold_trust);
   RUN_TEST(test_shutdown_does_not_replace_the_replay_after_a_lost_state);
   RUN_TEST(test_clockless_latest_reads_do_not_stop_the_settling);
   return UNITY_END();
