@@ -383,6 +383,9 @@ public:
   /// The time limit counts from the start call. A nowMs up to 60 s older than
   /// the start counts as no time passed. The first poll may come at most 49.7
   /// days minus 60 s after the start, later the 32-bit time repeats.
+  /// A conversion or quiet interval begins with the first reading after the
+  /// transfer. A reading older than one that a start call, poll() or service()
+  /// already had begins no interval, because it can come from before the transfer.
   /// @param nowMs Current time in the operation's original time domain.
   /// @param maxTransactions Callback budget, clamped to three and to the whole
   ///        milliseconds remaining before the deadline; zero is bus-silent.
@@ -544,8 +547,10 @@ public:
   /// Call it after a power loss, brown-out or reset of the chip, also after a
   /// general call reset by another bus user. Trust becomes UNKNOWN, a waiting
   /// value is dropped and hardwareConfigDirty() reports CONFIG_UNKNOWN. Typed
-  /// reads and direct starts are refused until recover(), startRecover() or an
-  /// apply succeeds. The desired profile, counters and an unread result stay.
+  /// reads and direct starts, also with setMode() or writeConfig(), are refused
+  /// until recover(), startRecover() or an apply succeeds. A shutdown proves only
+  /// an idle chip and does not end this. The desired profile, counters and an
+  /// unread result stay.
   /// @return OK; NOT_INITIALIZED when unbound; BUSY during an active operation.
   Status invalidateDeviceState();
 
@@ -633,7 +638,8 @@ public:
   /// UNSUPPORTED_OPERATION in continuous mode; BUSY for an active job/conversion;
   /// or the transport failure with its detail. Ambiguous writes require recovery.
   /// CONFIG_UNKNOWN without I2C when the cached comparator is on and its
-  /// thresholds are not proven, see setThresholds().
+  /// thresholds are not proven, see setThresholds(), or when a lost device state
+  /// needs a recovery first, see invalidateDeviceState().
   Status startConversion();
 
   /// Select the mux and start one single-shot conversion in one CONFIG write.
@@ -906,7 +912,8 @@ public:
   /// @param config Raw 16-bit CONFIG value. PGA aliases 110b and 111b map to Gain::FSR_0_256V.
   /// @return Status::Ok() when the register is written and cache is updated.
   /// INVALID_CONFIG without I2C when the queue would be enabled with unusable
-  /// retained thresholds, CONFIG_UNKNOWN when these are not proven.
+  /// retained thresholds, CONFIG_UNKNOWN when these are not proven or when the
+  /// word would start a conversion after invalidateDeviceState().
   Status writeConfig(uint16_t config);
 
   /// @}
@@ -1108,12 +1115,15 @@ private:
 
   // === Internal ===
   Status _readConversionReadyAt(uint32_t nowMs, bool& ready);
-  uint32_t _continuousElapsedMs() const;
-  void _restartContinuousTiming(uint32_t minimumLeadMs);
+  uint32_t _observedMs() const;
+  uint32_t _settleLeftMs(uint32_t nowMs);
+  void _armConversionTiming(uint32_t nowMs);
+  void _restartFreshInterval();
+  void _restartContinuousTiming(uint32_t previousPeriodMs);
   Status _probeRaw();
   Status _applyCachedConfigSynchronously();
   Status _runCompatibilityOperation(OperationToken token);
-  Status _checkComparatorUse(ComparatorQueue queue) const;
+  Status _checkDirectConfig(uint16_t config) const;
   Status _writeConfigOnly(uint32_t previousPeriodMs = 0);
   void _loseDeviceState(const Status& cause);
   void _requireConversionReconciliation();
@@ -1129,6 +1139,9 @@ private:
   PollResult _pollResult(Status status, uint8_t instructionsUsed) const;
   PollResult _finishOperation(const Status& status, OperationState state,
                               uint8_t transactionsUsed, bool sampleValid = false);
+  void _noteReading(uint32_t nowMs);
+  bool _jobWaitRuns(uint32_t nowMs);
+  PollResult _stopOperation(const Status& reason, OperationState terminalState);
   PollResult _abandonConversion(const Status& reason, OperationState terminalState,
                                 uint8_t transactionsUsed);
   Status _beginOperation(OperationKind kind, uint32_t nowMs, uint32_t deadlineMs,
@@ -1162,6 +1175,7 @@ private:
   uint8_t _hardwareConfigDirtyAddress = kInvalidDirtyAddress;
   bool _thresholdsTrusted = false;  // The chip holds the cached threshold pair.
   bool _comparatorMayRun = true;    // No CONFIG word proves a disabled queue.
+  bool _replayRequired = false;     // The device state was reported lost or reset.
   ConfigurationState _configurationState = ConfigurationState::UNBOUND;
   ConfigurationState _configurationStateBeforeOperation = ConfigurationState::UNBOUND;
   uint32_t _configGeneration = 0;
@@ -1182,9 +1196,6 @@ private:
   Status _abandonStatus = Status::Ok();
   Status _laterStatus = Status::Ok();
   OperationState _abandonTerminalState = OperationState::FAILED;
-  bool _abandonWaitStartPending = false;
-  uint32_t _abandonWaitStartMs = 0;
-  uint32_t _abandonWaitDurationMs = 0;
 
   // === Owner Operation State ===
   OperationKind _operationKind = OperationKind::NONE;
@@ -1193,7 +1204,6 @@ private:
   uint32_t _nextOperationToken = 1;
   uint32_t _operationStartMs = 0;
   uint32_t _operationLimitMs = 0;
-  uint32_t _pollNowMs = 0;
   uint32_t _activeTransferTimeoutMs = 0;
   bool _terminalResultAvailable = false;
   OperationResult _terminalResult{};
@@ -1215,9 +1225,11 @@ private:
   uint32_t _conversionStartMs = 0;
   bool _conversionStartMsValid = false;
   int16_t _lastRawValue = 0;
-  uint32_t _continuousLeadMs = 0;  // Wait before one full current-rate period.
-  uint32_t _continuousSettleMs = 0;  // Until a value with the present settings exists.
-  uint32_t _lastServiceMs = 0;     // Last observed time without a clock hook.
+  uint32_t _continuousSettleMs = 0;  // Time left until a value with the present settings.
+  uint32_t _settleStartMs = 0;       // Reading up to which that time was counted down.
+  bool _settleStartMsValid = false;
+  uint32_t _lastReadingMs = 0;       // Newest time given to start*(), poll() or service().
+  bool _readingKnown = false;
 };
 
 } // namespace ADS1115

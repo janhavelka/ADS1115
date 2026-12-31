@@ -5354,9 +5354,9 @@ void test_owner_safe_tokened_read_publishes_atomic_sample_exactly_once() {
 void test_owner_safe_deadline_is_wrap_safe_and_reconciles_without_i2c() {
   FakeBus bus;
   ADS1115::ADS1115 dev;
-  initializeOwnerSafe(dev, bus, makeDeviceProfile());
-  resetIoCounters(bus);
   const uint32_t startMs = 0xFFFFFFF0U;
+  initializeOwnerSafe(dev, bus, makeDeviceProfile(), startMs);
+  resetIoCounters(bus);
   const uint32_t deadlineMs = 0x00000020U;
   ChannelRequest request;
   OperationToken token;
@@ -6070,12 +6070,12 @@ void test_owner_ready_poll_retry_is_data_rate_bounded() {
   ADS1115::ADS1115 dev;
   DeviceProfile profile = makeDeviceProfile();
   profile.dataRate = DataRate::SPS_8;
-  initializeOwnerSafe(dev, bus, profile, 1000U);
+  const uint32_t startMs = UINT32_MAX - 100U;
+  initializeOwnerSafe(dev, bus, profile, startMs);
   resetIoCounters(bus);
 
   ChannelRequest request;
   OperationToken token;
-  const uint32_t startMs = UINT32_MAX - 100U;
   TEST_ASSERT_TRUE(dev.startRead(request, startMs, startMs + 500U, token).inProgress());
   TEST_ASSERT_FALSE(dev.poll(startMs, 1U).done);
   TEST_ASSERT_FALSE(dev.poll(startMs, 1U).done);
@@ -6397,10 +6397,10 @@ void test_owner_start_wait_uses_post_callback_boundary_across_wrap() {
   FakeBus bus;
   bus.modelConversionState = true;
   ADS1115::ADS1115 dev;
-  initializeOwnerSafe(dev, bus, makeDeviceProfile());
+  const uint32_t startMs = UINT32_MAX - 5U;
+  initializeOwnerSafe(dev, bus, makeDeviceProfile(), startMs);
   resetIoCounters(bus);
   const uint32_t conversionMs = ownerConversionTimeMs(DataRate::SPS_128);
-  const uint32_t startMs = UINT32_MAX - 5U;
   bus.nowMs = startMs;
   bus.writeAdvanceMs = 8U;
   ChannelRequest request;
@@ -8101,17 +8101,17 @@ void test_vectors_wait_covers_clock_steps_plus_one() {
       profile.dataRate = v.rate;
       TEST_ASSERT_TRUE(dev.bind(cfg, profile).ok());
       TEST_ASSERT_EQUAL_UINT32(waits[i], dev.getConversionTimeMs());
+      // wait_anchor: the start transfer runs from 4294967200 to 4294967290.
+      const uint32_t startMs = 4294967200U;
+      const uint32_t anchorMs = 4294967290U;
       OperationToken token;
-      TEST_ASSERT_TRUE(dev.startInitialize(0U, 1000U, token).inProgress());
-      while (!dev.poll(0U, 3U).done) {
+      TEST_ASSERT_TRUE(dev.startInitialize(startMs, startMs + 1000U, token).inProgress());
+      while (!dev.poll(startMs, 3U).done) {
       }
       OperationResult result;
       TEST_ASSERT_TRUE(dev.takeResult(token, result).ok());
       TEST_ASSERT_TRUE(result.status.ok());
 
-      // wait_anchor: the start transfer runs from 4294967200 to 4294967290.
-      const uint32_t startMs = 4294967200U;
-      const uint32_t anchorMs = 4294967290U;
       resetIoCounters(bus);
       TEST_ASSERT_TRUE(
           dev.startRead(ChannelRequest{}, startMs, startMs + 5000U, token).inProgress());
@@ -8312,11 +8312,12 @@ void test_direct_wait_ignores_an_older_reading() {
 // Group "sample" ids 02 and 03 (D09): after a failed read only the chip decides.
 void test_vectors_sample_ready_again_only_from_the_chip() {
   for (uint8_t clock = 0; clock < 2U; ++clock) {
-    for (uint8_t busy = 0; busy < 2U; ++busy) {
+    for (uint8_t busy = 0; busy < 3U; ++busy) {
       FakeBus bus;
       ADS1115::ADS1115 dev;
       Config cfg = makeConfig(bus);
       cfg.nowMs = clock != 0U ? fakeNowMs : nullptr;
+      const uint32_t startMs = bus.nowMs;
       TEST_ASSERT_TRUE(dev.begin(cfg).ok());
       bus.reg[cmd::REG_CONVERSION] = 0x0123U;
       TEST_ASSERT_TRUE(dev.startConversion().inProgress());
@@ -8338,7 +8339,30 @@ void test_vectors_sample_ready_again_only_from_the_chip() {
         bus.configReadXorMask = cmd::MASK_OS;
         TEST_ASSERT_TRUE(dev.readRaw(raw).is(Err::CONVERSION_NOT_READY));
         TEST_ASSERT_EQUAL_UINT32(2U, bus.readCalls);
+        // Busy proves a running conversion again: no second start, and the limit
+        // of 10 + 140 ms from the first start ends the wait.
+        TEST_ASSERT_TRUE(dev.startConversion(Mux::AIN1_GND).is(Err::BUSY));
+        assertNoIoSince(bus, 0U, 2U);
+        bus.nowMs = startMs + 149U;
+        TEST_ASSERT_TRUE(dev.service(bus.nowMs).ok());
+        TEST_ASSERT_TRUE(dev.readRaw(raw).is(Err::CONVERSION_NOT_READY));
+        bus.nowMs = startMs + 150U;
+        const Status stuck = busy == 1U || clock == 0U ? dev.service(bus.nowMs)
+                                                       : dev.readConversionReady(ready);
+        TEST_ASSERT_TRUE(stuck.is(Err::TIMEOUT));
+        assertDirtyDiagnostic(dev, Err::TIMEOUT, 0x4583);
+        TEST_ASSERT_TRUE(dev.startConversion().is(Err::BUSY));
+        TEST_ASSERT_EQUAL_UINT32(0U, bus.writeCalls);
         bus.configReadXorMask = 0U;
+        OperationToken token;
+        TEST_ASSERT_TRUE(dev.startRecover(bus.nowMs, bus.nowMs + 1000U, token).inProgress());
+        while (!dev.poll(bus.nowMs, 1U).done) {
+          bus.nowMs += 10U;
+        }
+        OperationResult result;
+        TEST_ASSERT_TRUE(dev.takeResult(token, result).ok());
+        TEST_ASSERT_TRUE(result.status.ok());
+        TEST_ASSERT_TRUE(dev.startConversion().inProgress());
         continue;
       }
       TEST_ASSERT_TRUE(dev.readRaw(raw).ok());
@@ -10068,7 +10092,9 @@ void test_continuous_read_raw_refuses_an_uncertain_state() {
   }
 }
 
-// Without a clock hook only service() brings the time.
+// Without a clock hook only service() brings the time. A latest read does not stop
+// the settling: 20 ms after the first service() the value counts as settled, also
+// when it was read before. An earlier version counted again from the next service().
 void test_continuous_read_raw_without_a_clock_hook() {
   FakeBus bus;
   ADS1115::ADS1115 dev;
@@ -10084,9 +10110,9 @@ void test_continuous_read_raw_without_a_clock_hook() {
   TEST_ASSERT_TRUE(dev.service(115U).ok());
   TEST_ASSERT_TRUE(dev.readLatestRaw(raw).ok());  // 5 ms of the settling are left
   TEST_ASSERT_TRUE(dev.service(116U).ok());
-  TEST_ASSERT_TRUE(dev.service(120U).ok());
+  TEST_ASSERT_TRUE(dev.service(119U).ok());
   TEST_ASSERT_TRUE(dev.readRaw(raw).is(Err::CONVERSION_NOT_READY));
-  TEST_ASSERT_TRUE(dev.service(121U).ok());
+  TEST_ASSERT_TRUE(dev.service(120U).ok());
   TEST_ASSERT_TRUE(dev.readRaw(raw).ok());
   TEST_ASSERT_TRUE(dev.readRaw(raw).ok());
 }
@@ -10507,6 +10533,425 @@ void test_no_end_of_any_job_leaves_an_unusable_comparator() {
   TEST_ASSERT_TRUE(ended > 10000U);
 }
 
+static void fakeYieldUntilFirstRead(void* user) {
+  FakeBus* bus = static_cast<FakeBus*>(user);
+  bus->nowMs += bus->readCalls == 0U ? 1U : 0U;
+}
+
+// The failed check of a confirmed start keeps its own reason, also when the clock
+// stops afterwards or is the only fault.
+void test_unverified_start_records_its_reason() {
+  for (uint8_t fault = 0; fault < 4U; ++fault) {
+    FakeBus bus;
+    ADS1115::ADS1115 dev;
+    const bool stallOnly = fault == 3U;
+    Config cfg = makeConfig(bus);
+    cfg.cooperativeYield = stallOnly ? fakeYield : fakeYieldUntilFirstRead;
+    TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+    resetIoCounters(bus);
+    bus.failReadStatus = Status::Error(Err::I2C_BUS, "ready", -81);
+    bus.failReadOnCall = stallOnly ? 0U : 1U;
+    OperationToken token;
+    if (fault < 2U) {
+      ChannelRequest request;
+      request.mux = Mux::AIN3_GND;
+      TEST_ASSERT_TRUE(
+          dev.startRead(request, bus.nowMs, bus.nowMs + 500U, token).inProgress());
+      TEST_ASSERT_FALSE(dev.poll(bus.nowMs, 1U).done);
+      TEST_ASSERT_FALSE(dev.poll(bus.nowMs, 1U).done);
+      bus.nowMs += 10U;
+      TEST_ASSERT_TRUE(dev.poll(bus.nowMs, 1U).status.is(Err::I2C_BUS));
+      if (fault == 1U) {
+        (void)dev.cancelActiveOperation();
+      }
+    } else {
+      int16_t raw = 77;
+      TEST_ASSERT_TRUE(
+          dev.readBlocking(raw, 500U).is(stallOnly ? Err::CLOCK_STALLED : Err::I2C_BUS));
+      TEST_ASSERT_EQUAL_INT16(77, raw);
+      token = dev.activeOperationToken();
+    }
+    const Err reason = stallOnly ? Err::CLOCK_STALLED : Err::I2C_BUS;
+    const int32_t detail = stallOnly ? 100000 : -81;
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(OperationState::RECONCILING),
+                            static_cast<uint8_t>(dev.operationState()));
+    assertDirtyDiagnostic(dev, reason, detail);
+    TEST_ASSERT_EQUAL_HEX8(0x48U, dev._hardwareConfigDirtyAddress);
+
+    const OperationResult result = finishOwner(dev, bus, token);
+    TEST_ASSERT_TRUE(result.status.is(reason));
+    TEST_ASSERT_TRUE(result.hardwareStateUncertain);
+    TEST_ASSERT_TRUE(result.laterStatus.is(fault == 0U   ? Err::OK
+                                           : fault == 1U ? Err::CANCELLED
+                                           : fault == 2U ? Err::CLOCK_STALLED
+                                                         : Err::OK));
+    assertDirtyDiagnostic(dev, reason, detail);
+    assertTrust(dev, ConfigurationState::UNKNOWN);
+
+    TEST_ASSERT_TRUE(dev.startRecover(bus.nowMs, bus.nowMs + 1000U, token).inProgress());
+    TEST_ASSERT_TRUE(finishOwner(dev, bus, token).status.ok());
+    TEST_ASSERT_FALSE(dev.hardwareConfigDirty());
+
+    // After the check only the value is lost, not the trust.
+    TEST_ASSERT_TRUE(
+        dev.startRead(ChannelRequest{}, bus.nowMs, bus.nowMs + 500U, token).inProgress());
+    bus.failReadOnCall = bus.readCalls + 2U;
+    TEST_ASSERT_TRUE(finishOwner(dev, bus, token).status.is(Err::I2C_BUS));
+    TEST_ASSERT_FALSE(dev.hardwareConfigDirty());
+    assertTrust(dev, ConfigurationState::VERIFIED);
+  }
+}
+
+// The callback at t = 0 can block. A reading from before it is no proof that the
+// wait may start, whatever task hands it over. 8 SPS and 10 ms steps need 150 ms.
+void test_older_reading_starts_no_wait() {
+  enum Wait : uint8_t { CONVERSION, ABANDONED, STOP, NEXT_OPERATION, LATE_FIRST_POLL, WAITS };
+  const uint32_t starts[] = {4U, 1004U, 4294967294U};
+  // Newest reading after the callback: same tick, later, after a long gap.
+  const uint32_t firsts[] = {0U, 7U, 2147483700U};
+  for (uint8_t wait = 0; wait < WAITS; ++wait) {
+    for (const uint32_t startMs : starts) {
+      for (const uint32_t firstMs : firsts) {
+        const uint32_t limitMs = 2147483647U;
+        if (firstMs > limitMs && wait != ABANDONED) {
+          continue;  // The deadline comes first.
+        }
+        FakeBus bus;
+        bus.modelConversionState = true;
+        bus.nowMs = startMs;
+        ADS1115::ADS1115 dev;
+        DriverConfig cfg = makeDriverConfig(bus);
+        cfg.clockStepMs = 10U;
+        DeviceProfile profile = makeDeviceProfile();
+        profile.dataRate = DataRate::SPS_8;
+        profile.mode = wait == STOP ? Mode::CONTINUOUS : Mode::SINGLE_SHOT;
+        TEST_ASSERT_TRUE(dev.bind(cfg, profile).ok());
+        OperationToken token;
+        const uint32_t initMs = wait == LATE_FIRST_POLL ? startMs - 500U : startMs;
+        TEST_ASSERT_TRUE(dev.startInitialize(initMs, initMs + limitMs, token).inProgress());
+        while (!dev.poll(initMs, 1U).done) {
+        }
+        OperationResult result;
+        TEST_ASSERT_TRUE(dev.takeResult(token, result).ok());
+        TEST_ASSERT_TRUE(result.status.ok());
+        resetIoCounters(bus);
+
+        // This start reading is itself older than the last poll.
+        const uint32_t beginMs = wait == NEXT_OPERATION ? startMs - 30U : startMs;
+        TEST_ASSERT_TRUE((wait == STOP ? dev.startShutdown(beginMs, beginMs + limitMs, token)
+                                       : dev.startRead(ChannelRequest{}, beginMs,
+                                                       beginMs + limitMs, token)).inProgress());
+        TEST_ASSERT_FALSE(
+            dev.poll(wait == LATE_FIRST_POLL ? startMs - 30U : beginMs, 1U).done);
+        assertNoIoSince(bus, 1U, 0U);
+        if (wait == ABANDONED) {
+          (void)dev.cancelActiveOperation();
+        }
+        TEST_ASSERT_FALSE(dev.poll(startMs - 20U, 1U).done);
+        TEST_ASSERT_FALSE(dev.poll(startMs - 1U, 1U).done);
+
+        const uint32_t armedMs = startMs + firstMs;
+        TEST_ASSERT_FALSE(dev.poll(armedMs, 1U).done);
+        TEST_ASSERT_FALSE(dev.poll(armedMs - 20U, 1U).done);
+        TEST_ASSERT_FALSE(dev.poll(armedMs + 149U, 1U).done);
+        assertNoIoSince(bus, 1U, 0U);
+        bus.nowMs = armedMs + 150U;
+        const PollResult poll = dev.poll(bus.nowMs, 1U);
+        if (wait == ABANDONED) {
+          TEST_ASSERT_TRUE(poll.done);
+        } else {
+          assertNoIoSince(bus, 1U, 1U);
+        }
+      }
+    }
+  }
+}
+
+// The same for the retry after a busy answer and for service() without a clock.
+void test_older_reading_moves_no_running_wait() {
+  FakeBus bus;
+  ADS1115::ADS1115 dev;
+  DeviceProfile profile = makeDeviceProfile();
+  profile.dataRate = DataRate::SPS_8;
+  (void)initializeOwnerSafe(dev, bus, profile, 0U);
+  resetIoCounters(bus);
+  OperationToken token;
+  TEST_ASSERT_TRUE(dev.startRead(ChannelRequest{}, 1000U, 9000U, token).inProgress());
+  TEST_ASSERT_FALSE(dev.poll(1000U, 1U).done);
+  TEST_ASSERT_FALSE(dev.poll(1001U, 1U).done);
+  TEST_ASSERT_FALSE(dev.poll(1141U, 0U).done);
+  bus.configReadXorMask = cmd::MASK_OS;
+  TEST_ASSERT_FALSE(dev.poll(1100U, 1U).done);  // Busy: the next question is due at 1159.
+  TEST_ASSERT_FALSE(dev.poll(1158U, 1U).done);
+  TEST_ASSERT_EQUAL_UINT32(1U, bus.readCalls);
+  TEST_ASSERT_FALSE(dev.poll(1159U, 1U).done);
+  TEST_ASSERT_EQUAL_UINT32(2U, bus.readCalls);
+
+  FakeBus running;
+  ADS1115::ADS1115 clockless;
+  beginContinuous(clockless, running, nullptr);
+  int16_t raw = 0;
+  TEST_ASSERT_TRUE(clockless.service(1000U).ok());
+  TEST_ASSERT_TRUE(clockless.setGain(Gain::FSR_1_024V).ok());
+  TEST_ASSERT_TRUE(clockless.service(985U).ok());
+  TEST_ASSERT_TRUE(clockless.service(1005U).ok());
+  TEST_ASSERT_TRUE(clockless.readRaw(raw).is(Err::CONVERSION_NOT_READY));
+  TEST_ASSERT_TRUE(clockless.service(1024U).ok());
+  TEST_ASSERT_TRUE(clockless.readRaw(raw).is(Err::CONVERSION_NOT_READY));
+  TEST_ASSERT_TRUE(clockless.service(1025U).ok());
+  TEST_ASSERT_TRUE(clockless.readRaw(raw).ok());
+
+  // A synchronous call without a clock forgets no reading and adds none.
+  FakeBus idle;
+  ADS1115::ADS1115 single;
+  Config cfg = makeConfig(idle);
+  cfg.nowMs = nullptr;
+  bool ready = false;
+  TEST_ASSERT_TRUE(single.begin(cfg).ok());
+  TEST_ASSERT_TRUE(single.shutdown().ok());
+  TEST_ASSERT_TRUE(single.startConversion().inProgress());
+  TEST_ASSERT_TRUE(single.service(4294967280U).ok());
+  TEST_ASSERT_TRUE(single.service(4294967290U).ok());
+  TEST_ASSERT_TRUE(single.readConversionReady(ready).ok());
+  TEST_ASSERT_TRUE(ready);
+  TEST_ASSERT_TRUE(single.recover().ok());
+  TEST_ASSERT_TRUE(single.startConversion().inProgress());
+  TEST_ASSERT_TRUE(single.service(4294967285U).ok());
+  TEST_ASSERT_TRUE(single.service(4294967295U).ok());
+  TEST_ASSERT_TRUE(single.readConversionReady(ready).ok());
+  TEST_ASSERT_FALSE(ready);
+}
+
+// A replay that finds other settings than the verified ones cannot fall back to
+// the old trust when it ends early. Only the OS bit may differ: a busy one is no
+// drift, but the replay then has to stop the chip first.
+void test_early_end_after_seen_drift_never_restores_the_trust() {
+  enum : uint8_t { BY_CANCEL = WRONG_DATA + 1U, BY_DEADLINE, ENDS };
+  enum : uint8_t { PLAIN, CHANNEL_READ, CONTINUOUS, INITIALIZE, SETUPS };
+  enum : uint8_t { OS_BUSY = cmd::BIT_OS, RESET, MATCHING, DRIFTS };
+  for (uint8_t drift = 0; drift < DRIFTS; ++drift) {
+    const bool drifted = drift != OS_BUSY && drift != MATCHING;
+    for (uint8_t setup = 0; setup < SETUPS; ++setup) {
+      for (uint8_t end = ADDRESS_NACK; end < ENDS; ++end) {
+        for (uint32_t stopAfter = 1U;; ++stopAfter) {
+          FakeBus bus;
+          ADS1115::ADS1115 dev;
+          initializeComparator(dev, bus, {-7, 9, ComparatorQueue::ASSERT_1},
+                               setup == CONTINUOUS ? Mode::CONTINUOUS : Mode::SINGLE_SHOT);
+          bus.modelConversionState = false;
+          OperationToken token;
+          ChannelRequest request;
+          if (setup == CHANNEL_READ) {  // Its MUX and PGA are the verified ones then.
+            request.mux = Mux::AIN3_GND;
+            request.gain = Gain::FSR_0_512V;
+            TEST_ASSERT_TRUE(
+                dev.startRead(request, bus.nowMs, bus.nowMs + 500U, token).inProgress());
+            TEST_ASSERT_TRUE(finishOwner(dev, bus, token).status.ok());
+          }
+          const uint32_t generation = dev.configurationGeneration();
+          if (drift == RESET) {  // Nobody reported it.
+            bus.reg[cmd::REG_CONFIG] = 0x8583U;
+            bus.reg[cmd::REG_LO_THRESH] = 0x8000U;
+            bus.reg[cmd::REG_HI_THRESH] = 0x7FFFU;
+          } else if (drift != MATCHING) {
+            bus.reg[cmd::REG_CONFIG] ^= static_cast<uint16_t>(1U << drift);
+          }
+          const uint16_t seen = bus.reg[cmd::REG_CONFIG];
+          TEST_ASSERT_TRUE(dev.probe().ok());  // The public probe judges nothing.
+          assertTrust(dev, ConfigurationState::VERIFIED);
+
+          const uint32_t limitMs = bus.nowMs + 100000U;
+          TEST_ASSERT_TRUE((setup == INITIALIZE
+                                ? dev.startInitialize(bus.nowMs, limitMs, token)
+                                : dev.startRecover(bus.nowMs, limitMs, token)).inProgress());
+          const uint32_t base = bus.transfers;
+          if (end <= WRONG_DATA) {
+            bus.faultKind = end;
+            bus.faultOnTransfer = base + stopAfter + 1U;
+          }
+          while (dev.jobActive() && bus.transfers - base < stopAfter) {
+            (void)dev.poll(bus.nowMs, 1U);
+            bus.nowMs += 10U;
+          }
+          if (stopAfter == 1U) {
+            assertTrust(dev, ConfigurationState::APPLYING);
+          }
+          if (end == BY_CANCEL) {
+            (void)dev.cancelActiveOperation();
+          } else if (end == BY_DEADLINE) {
+            bus.nowMs = limitMs;
+          }
+          const OperationResult result = finishOwner(dev, bus, token);
+          bus.faultOnTransfer = 0U;
+          if (dev.configurationState() == ConfigurationState::VERIFIED) {
+            TEST_ASSERT_TRUE(cacheMatchesChip(dev, bus));
+          }
+          if (result.status.ok()) {
+            break;
+          }
+          const bool beforeWrites =
+              stopAfter == 1U && (end == ADDRESS_NACK || end == BY_CANCEL || end == BY_DEADLINE);
+          if (beforeWrites && !drifted) {
+            const bool idle = drift == MATCHING && setup != CONTINUOUS;
+            assertTrust(dev, idle ? ConfigurationState::VERIFIED : ConfigurationState::UNKNOWN);
+            TEST_ASSERT_FALSE(dev.hardwareConfigDirty());
+            continue;
+          }
+          if (beforeWrites) {
+            assertDirtyDiagnostic(dev, Err::READBACK_MISMATCH, seen);
+          }
+          assertTrust(dev, ConfigurationState::UNKNOWN);
+          TEST_ASSERT_TRUE(result.hardwareStateUncertain);
+          TEST_ASSERT_TRUE(dev.hardwareConfigDirty());
+          TEST_ASSERT_EQUAL_UINT32(generation, dev.configurationGeneration());
+          const uint32_t transfers = bus.transfers;
+          if (drifted) {  // The thresholds are in doubt too.
+            TEST_ASSERT_FALSE(dev.setComparatorQueue(ComparatorQueue::ASSERT_2).ok());
+          }
+          TEST_ASSERT_FALSE(
+              dev.startRead(request, bus.nowMs, bus.nowMs + 500U, token).inProgress());
+          TEST_ASSERT_EQUAL_UINT32(transfers, bus.transfers);
+
+          TEST_ASSERT_TRUE(dev.startRecover(bus.nowMs, bus.nowMs + 1000U, token).inProgress());
+          TEST_ASSERT_TRUE(finishOwner(dev, bus, token).status.ok());
+          assertTrust(dev, ConfigurationState::VERIFIED);
+          TEST_ASSERT_TRUE(cacheMatchesChip(dev, bus));
+        }
+      }
+    }
+  }
+}
+
+// A shutdown proves an idle chip, not its thresholds. After a reset or a reported
+// loss only a verified replay allows the next direct start.
+void test_shutdown_does_not_replace_the_replay_after_a_lost_state() {
+  enum Loss : uint8_t { NOTHING, RESET, AMBIGUOUS_RESET, INVALIDATED, LOSSES };
+  const ComparatorQueue queues[] = {ComparatorQueue::DISABLE, ComparatorQueue::ASSERT_1};
+  for (uint8_t loss = 0; loss < LOSSES; ++loss) {
+    for (const ComparatorQueue queue : queues) {
+      FakeBus bus;
+      ADS1115::ADS1115 dev;
+      initializeComparator(dev, bus, {-20, 20, queue});
+      if (loss == RESET) {
+        TEST_ASSERT_TRUE(dev.generalCallReset().ok());
+      } else if (loss == AMBIGUOUS_RESET) {
+        bus.writeStatus = Status::Error(Err::I2C_TIMEOUT, "reset", -9);
+        bus.applyFailedWrite = true;
+        TEST_ASSERT_TRUE(dev.generalCallReset().is(Err::I2C_TIMEOUT));
+        bus.writeStatus = Status::Ok();
+      } else if (loss == INVALIDATED) {
+        TEST_ASSERT_TRUE(dev.invalidateDeviceState().ok());
+      }
+      OperationToken token;
+      TEST_ASSERT_TRUE(dev.startShutdown(bus.nowMs, bus.nowMs + 1000U, token).inProgress());
+      TEST_ASSERT_TRUE(finishOwner(dev, bus, token).status.ok());
+      if (loss == NOTHING) {
+        TEST_ASSERT_TRUE(dev.startConversion(Mux::AIN1_GND).inProgress());
+        continue;
+      }
+
+      for (uint8_t failedReplay = 0; failedReplay < 3U; ++failedReplay) {
+        if (failedReplay != 0U) {
+          bus.faultKind = ADDRESS_NACK;
+          bus.faultOnTransfer = bus.transfers + (failedReplay == 1U ? 1U : 4U);
+          TEST_ASSERT_TRUE(dev.startRecover(bus.nowMs, bus.nowMs + 1000U, token).inProgress());
+          TEST_ASSERT_FALSE(finishOwner(dev, bus, token).status.ok());
+          TEST_ASSERT_TRUE(dev.startShutdown(bus.nowMs, bus.nowMs + 1000U, token).inProgress());
+          TEST_ASSERT_TRUE(finishOwner(dev, bus, token).status.ok());
+        }
+        const uint32_t transfers = bus.transfers;
+        TEST_ASSERT_TRUE(dev.startConversion().is(Err::CONFIG_UNKNOWN));
+        TEST_ASSERT_TRUE(dev.startConversion(Mux::AIN1_GND).is(Err::CONFIG_UNKNOWN));
+        TEST_ASSERT_TRUE(dev.setMode(Mode::CONTINUOUS).is(Err::CONFIG_UNKNOWN));
+        TEST_ASSERT_TRUE(dev.writeConfig(0xC583U).is(Err::CONFIG_UNKNOWN));
+        TEST_ASSERT_TRUE(dev.writeConfig(0x0483U).is(Err::CONFIG_UNKNOWN));
+        TEST_ASSERT_EQUAL_UINT32(transfers, bus.transfers);
+        TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Mode::SINGLE_SHOT),
+                                static_cast<uint8_t>(dev.getMode()));
+        assertTrust(dev, ConfigurationState::UNKNOWN);
+      }
+      if (queue == ComparatorQueue::DISABLE) {
+        TEST_ASSERT_TRUE(dev.setGain(Gain::FSR_1_024V).ok());  // This starts nothing.
+      }
+      TEST_ASSERT_TRUE(dev.writeRegister16(cmd::REG_CONFIG, 0x8583U).ok());
+
+      TEST_ASSERT_TRUE(dev.startRecover(bus.nowMs, bus.nowMs + 1000U, token).inProgress());
+      TEST_ASSERT_TRUE(finishOwner(dev, bus, token).status.ok());
+      TEST_ASSERT_TRUE(cacheMatchesChip(dev, bus));
+      TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+    }
+  }
+}
+
+// Latest reads in every millisecond must not push the end of the settling away,
+// and they must not make an old value count as fresh.
+void test_clockless_latest_reads_do_not_stop_the_settling() {
+  const uint32_t starts[] = {100U, 100000U, 4294967290U};
+  for (const uint32_t startMs : starts) {
+    for (uint8_t change = 0; change < 3U; ++change) {
+      FakeBus bus;
+      ADS1115::ADS1115 dev;
+      Config cfg = makeConfig(bus);
+      cfg.nowMs = nullptr;
+      cfg.mode = Mode::CONTINUOUS;
+      cfg.dataRate = change == 0U ? DataRate::SPS_128 : DataRate::SPS_8;
+      TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+      uint32_t settleMs = 20U;
+      if (change != 0U) {
+        // One 8 SPS conversion can still run, then one with 860 SPS: 140 + 3 ms.
+        if (change == 2U) {
+          TEST_ASSERT_TRUE(dev.service(startMs - 5000U).ok());
+          TEST_ASSERT_TRUE(dev.service(startMs - 1000U).ok());
+          TEST_ASSERT_TRUE(dev.service(startMs - 500U).ok());
+        }
+        TEST_ASSERT_TRUE(dev.setDataRate(DataRate::SPS_860).ok());
+        settleMs = 143U;
+      }
+      resetIoCounters(bus);
+      int16_t raw = 0;
+      bool ready = true;
+      TEST_ASSERT_TRUE(dev.readRaw(raw).is(Err::CONVERSION_NOT_READY));
+      for (uint32_t ms = 0; ms < settleMs; ++ms) {
+        TEST_ASSERT_TRUE(dev.service(startMs + ms).ok());
+        TEST_ASSERT_TRUE(dev.readRaw(raw).is(Err::CONVERSION_NOT_READY));
+        TEST_ASSERT_TRUE(dev.readLatestRaw(raw).ok());
+        if (ms == 3U) {
+          // A failed recovery has no reading of its own.
+          bus.failReadOnCall = bus.readCalls + 1U;
+          TEST_ASSERT_TRUE(dev.recover().is(Err::I2C_ERROR));
+        }
+      }
+      TEST_ASSERT_TRUE(dev.service(startMs + settleMs).ok());
+      TEST_ASSERT_TRUE(dev.readConversionReady(ready).ok());
+      TEST_ASSERT_FALSE(ready);
+      TEST_ASSERT_TRUE(dev.readRaw(raw).ok());
+
+      // A fresh value still needs a full period after the last read.
+      const uint32_t periodMs = dev.getConversionTimeMs();
+      const uint32_t readMs = startMs + settleMs + 1U;
+      TEST_ASSERT_TRUE(dev.service(readMs).ok());
+      TEST_ASSERT_TRUE(dev.service(readMs + periodMs - 1U).ok());
+      TEST_ASSERT_TRUE(dev.readConversionReady(ready).ok());
+      TEST_ASSERT_FALSE(ready);
+      TEST_ASSERT_TRUE(dev.service(readMs + periodMs).ok());
+      TEST_ASSERT_TRUE(dev.readConversionReady(ready).ok());
+      TEST_ASSERT_TRUE(ready);
+
+      // After a replay the settling starts again, with the next service() call.
+      OperationToken token;
+      uint32_t pollMs = readMs + 1000U;
+      TEST_ASSERT_TRUE(dev.startRecover(pollMs, pollMs + 1000U, token).inProgress());
+      while (!dev.poll(pollMs, 1U).done) {
+        pollMs += 10U;
+      }
+      OperationResult result;
+      TEST_ASSERT_TRUE(dev.takeResult(token, result).ok());
+      TEST_ASSERT_TRUE(result.status.ok());
+      TEST_ASSERT_TRUE(dev.readRaw(raw).is(Err::CONVERSION_NOT_READY));
+    }
+  }
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_example_bus_clear_releases_lines_and_bounds_stuck_clock);
@@ -10813,5 +11258,11 @@ int main() {
   RUN_TEST(test_partly_applied_thresholds_refuse_every_comparator_start);
   RUN_TEST(test_shutdown_keeps_only_a_proven_comparator);
   RUN_TEST(test_no_end_of_any_job_leaves_an_unusable_comparator);
+  RUN_TEST(test_unverified_start_records_its_reason);
+  RUN_TEST(test_older_reading_starts_no_wait);
+  RUN_TEST(test_older_reading_moves_no_running_wait);
+  RUN_TEST(test_early_end_after_seen_drift_never_restores_the_trust);
+  RUN_TEST(test_shutdown_does_not_replace_the_replay_after_a_lost_state);
+  RUN_TEST(test_clockless_latest_reads_do_not_stop_the_settling);
   return UNITY_END();
 }

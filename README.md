@@ -306,6 +306,10 @@ the start, because the 32-bit time repeats. A running callback cannot be
 stopped, so an operation can pass its deadline by the longest time of one
 transfer.
 
+A conversion wait or quiet interval begins with the first reading after the
+transfer. When several tasks hand over their readings out of order, one that is
+older than a reading the driver already had begins no wait.
+
 Set `DriverConfig::clockStepMs` (or `Config::clockStepMs`) when the owner clock
 advances in larger steps than 1 ms, for example to 10 for a 100-Hz tick. Every
 conversion wait then lasts whole steps that cover the slowest conversion, plus
@@ -450,9 +454,9 @@ owner of admission, retry, backoff, reset, and recovery policy.
 Likewise, `DriverState::READY` alone is not proof that a sample is publishable.
 Require successful terminal completion, `sampleValid`, and verified clean
 configuration provenance.
-Tracked callbacks executed by owner operations timestamp health with that
-operation's current `poll(nowMs, ...)` value; legacy direct calls use the
-optional `Config::nowMs` hook.
+Tracked callbacks executed by owner operations timestamp health with the newest
+reading given to `poll(nowMs, ...)`; legacy direct calls use the optional
+`Config::nowMs` hook.
 
 Multi-register writes can partially reach hardware. The dirty diagnostic records
 the error for the latest hardware-affecting step of the current operation; a
@@ -467,7 +471,9 @@ lost its settings: after a brown-out or power cycle of its supply, or after
 another driver or bus user sent a general call reset. The driver cannot see such a restart
 by itself, a restarted chip still answers with its reset values. The call sends
 nothing. Typed reads and direct starts are refused until a successful recovery
-or apply. A driver object that was bound after a restart of the host knows
+or apply, also after a shutdown in between. When a recovery finds other settings
+than the verified ones, the trust stays `UNKNOWN` until a complete replay, even if
+it is cancelled at once. A driver object that was bound after a restart of the host knows
 nothing about the chip until `begin()` or `startInitialize()` succeeds.
 
 ## Migrating From 1.x And Advanced Diagnostics
@@ -498,8 +504,8 @@ progress under its old settings (TI SBAS444E §7.4.2.2). The driver allows
 the longer of the previous and new guarded periods, or any longer remaining
 time from an earlier change, then one full period at the new rate. Switching
 from 8 to 860 SPS therefore takes 140 + 3 = 143 ms from write completion.
-An early read preserves that deadline and also requires one current period
-after the read. A restart from idle needs two periods at the new rate.
+An early read preserves that deadline. `readConversionReady()` then also requires
+one current period after the read, `readRaw()` does not. A restart from idle needs two periods at the new rate.
 Only verified replay restores profile trust after an interrupted shutdown.
 Without `Config::nowMs`, use advancing `service(nowMs)` or `tick(nowMs)` calls.
 Without these calls either, `readRaw()` never gets ready in continuous mode; use

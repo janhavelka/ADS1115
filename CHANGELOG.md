@@ -59,7 +59,16 @@ Dates follow the [published GitHub releases](https://github.com/janhavelka/ADS11
 - After a failed conversion read, readiness comes from the chip again or, in
   continuous mode, after a new interval.
 - A direct conversion whose chip stays busy ends with `TIMEOUT` instead of "not
-  ready" for ever. Recovery is then required.
+  ready" for ever. Recovery is then required. This also holds after a failed read
+  of the value, and a new start is then refused while the chip reports busy.
+- A clock reading older than one the driver already had no longer starts a
+  conversion wait or quiet interval, so such a wait cannot end too early.
+- An owner read whose start was confirmed but whose CONFIG check failed or whose
+  clock stopped now records the reason in `hardwareConfigDirtyError()`.
+- A recovery that finds other settings than the verified ones, for example after
+  an unreported reset, no longer returns to `VERIFIED` when it is cancelled,
+  expires or fails before its first write. `hardwareConfigDirtyError()` then shows
+  `READBACK_MISMATCH` with the observed word.
 
 ### Added
 
@@ -71,7 +80,9 @@ Dates follow the [published GitHub releases](https://github.com/janhavelka/ADS11
   status bit of the device that answered. It needs the new optional `i2cRead`
   callback in `DriverConfig` or `Config`.
 - `invalidateDeviceState()` tells the driver, without bus access, that the chip
-  may have restarted. Typed reads and direct starts wait for a recovery.
+  may have restarted. Typed reads and direct starts wait for a recovery, a
+  shutdown in between does not lift this. The same holds after
+  `generalCallReset()`.
 - `OperationResult::laterStatus` keeps the first later failure beside the first
   one, for example a deadline that passes during the quiet interval.
 - `DriverConfig::clockStepMs` and `Config::clockStepMs` (default 1) lengthen the
@@ -87,8 +98,9 @@ Dates follow the [published GitHub releases](https://github.com/janhavelka/ADS11
   start or setting change. It answers `CONVERSION_NOT_READY` until a conversion
   with the present settings is done and `CONFIG_UNKNOWN` while the conversion
   state is uncertain. After that it returns the latest value at any time. Without
-  `nowMs` it needs `tick()` or `service()` calls. `readLatestRaw()` still reads at
-  once without a check; use it where the old behaviour is wanted.
+  `nowMs` it needs `tick()` or `service()` calls, and latest reads in between do
+  not delay it. `readLatestRaw()` still reads at once without a check; use it
+  where the old behaviour is wanted.
 - `Config::offlineThreshold` 0 now switches the `OFFLINE` label off. Before, it
   acted as 1.
 - The ESP-IDF component now requires ESP-IDF 5.5.5 or newer, before 5.0. The
