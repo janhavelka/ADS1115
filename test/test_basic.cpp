@@ -8620,6 +8620,986 @@ void test_every_field_value_reaches_config_and_the_next_one_is_refused() {
   }
 }
 
+static void assertTrust(const ADS1115::ADS1115& dev, ConfigurationState expected) {
+  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(expected),
+                          static_cast<uint8_t>(dev.configurationState()));
+}
+
+// Polls once with budget 0 and once with budget 1 until the operation ends, and
+// collects the states that waited for a transfer.
+static uint32_t pollZeroThenOne(ADS1115::ADS1115& dev, FakeBus& bus, uint32_t& nowMs) {
+  uint32_t seen = 0;
+  for (uint16_t step = 0; step < 400U; ++step) {
+    const uint32_t writes = bus.writeCalls;
+    const uint32_t reads = bus.readCalls;
+    const PollResult silent = dev.poll(nowMs, 0U);
+    TEST_ASSERT_FALSE(silent.done);
+    TEST_ASSERT_EQUAL_UINT8(0U, silent.instructionsUsed);
+    assertNoIoSince(bus, writes, reads);
+    const uint32_t state = static_cast<uint32_t>(dev.jobState());
+    const PollResult one = dev.poll(nowMs, 1U);
+    const uint32_t transfers = bus.writeCalls + bus.readCalls - writes - reads;
+    TEST_ASSERT_EQUAL_UINT32(one.instructionsUsed, transfers);
+    TEST_ASSERT_TRUE(transfers <= 1U);
+    if (transfers == 1U) {
+      seen |= 1UL << state;
+    } else {
+      nowMs++;
+    }
+    if (one.done) {
+      TEST_ASSERT_TRUE(one.status.ok());
+      OperationResult result;
+      TEST_ASSERT_TRUE(dev.takeResult(one.token, result).ok());
+      return seen;
+    }
+  }
+  TEST_FAIL_MESSAGE("operation did not end");
+  return 0;
+}
+
+// M2#7 (D14): every state that can transfer stays silent without a budget.
+void test_zero_budget_is_silent_at_all_eleven_transfer_states() {
+  FakeBus bus;
+  bus.reg[cmd::REG_CONFIG] = 0x0583U;  // chip converts, so the idle stop is needed
+  ADS1115::ADS1115 dev;
+  TEST_ASSERT_TRUE(dev.bind(makeDriverConfig(bus), makeDeviceProfile()).ok());
+  uint32_t nowMs = 100U;
+  OperationToken token;
+  TEST_ASSERT_TRUE(dev.startInitialize(nowMs, nowMs + 5000U, token).inProgress());
+  uint32_t seen = pollZeroThenOne(dev, bus, nowMs);
+  TEST_ASSERT_TRUE(dev.startRead(ChannelRequest{}, nowMs, nowMs + 5000U, token).inProgress());
+  seen |= pollZeroThenOne(dev, bus, nowMs);
+  TEST_ASSERT_TRUE(dev.startShutdown(nowMs, nowMs + 5000U, token).inProgress());
+  seen |= pollZeroThenOne(dev, bus, nowMs);
+  const JobState transferStates[] = {
+      JobState::PROBE_CONFIG,               JobState::SHUTDOWN_WRITE_CONFIG,
+      JobState::APPLY_WRITE_LOW_THRESHOLD,  JobState::APPLY_WRITE_HIGH_THRESHOLD,
+      JobState::APPLY_WRITE_CONFIG,         JobState::APPLY_VERIFY_LOW_THRESHOLD,
+      JobState::APPLY_VERIFY_HIGH_THRESHOLD, JobState::APPLY_VERIFY_CONFIG,
+      JobState::SINGLE_SHOT_WRITE_CONFIG,   JobState::SINGLE_SHOT_POLL_READY,
+      JobState::SINGLE_SHOT_READ_CONVERSION};
+  uint32_t expected = 0;
+  for (const JobState state : transferStates) {
+    expected |= 1UL << static_cast<uint32_t>(state);
+  }
+  TEST_ASSERT_EQUAL_HEX32(expected, seen);
+}
+
+// D14: never more transfers than asked for, and never more than three.
+void test_poll_never_exceeds_the_transfer_budget() {
+  const uint8_t budgets[] = {0U, 1U, 2U, 3U, 4U, 255U};
+  for (const uint8_t budget : budgets) {
+    FakeBus bus;
+    ADS1115::ADS1115 dev;
+    TEST_ASSERT_TRUE(dev.bind(makeDriverConfig(bus), makeDeviceProfile()).ok());
+    OperationToken token;
+    TEST_ASSERT_TRUE(dev.startInitialize(0U, 1000U, token).inProgress());
+    const PollResult poll = dev.poll(0U, budget);
+    const uint32_t expected = budget < 3U ? budget : 3U;
+    TEST_ASSERT_EQUAL_UINT32(expected, bus.writeCalls + bus.readCalls);
+    TEST_ASSERT_EQUAL_UINT32(expected, poll.instructionsUsed);
+  }
+}
+
+// M2#8: counters stop at their maximum.
+void test_health_counters_saturate() {
+  FakeBus bus;
+  ADS1115::ADS1115 dev;
+  TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+  uint16_t word = 0;
+  dev._totalSuccess = UINT32_MAX - 1U;
+  TEST_ASSERT_TRUE(dev.readConfig(word).ok());
+  TEST_ASSERT_EQUAL_UINT32(UINT32_MAX, dev.totalSuccess());
+  TEST_ASSERT_TRUE(dev.readConfig(word).ok());
+  TEST_ASSERT_EQUAL_UINT32(UINT32_MAX, dev.totalSuccess());
+
+  bus.readStatus = Status::Error(Err::I2C_BUS, "bus", -1);
+  dev._totalFailures = UINT32_MAX - 1U;
+  dev._consecutiveFailures = 254U;
+  for (uint8_t i = 0; i < 2U; ++i) {
+    TEST_ASSERT_TRUE(dev.readConfig(word).is(Err::I2C_BUS));
+    TEST_ASSERT_EQUAL_UINT32(UINT32_MAX, dev.totalFailures());
+    TEST_ASSERT_EQUAL_UINT8(255U, dev.consecutiveFailures());
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(DriverState::OFFLINE),
+                            static_cast<uint8_t>(dev.state()));
+  }
+  bus.readStatus = Status::Ok();
+  TEST_ASSERT_TRUE(dev.readConfig(word).ok());
+  TEST_ASSERT_EQUAL_UINT8(0U, dev.consecutiveFailures());
+  TEST_ASSERT_EQUAL_UINT32(UINT32_MAX, dev.totalFailures());
+}
+
+// M2#8 and group "health" ids 01 and 02 (D12): OFFLINE is a label. Refusals and
+// probes neither count nor clear.
+void test_vectors_health_counts_only_transfers() {
+  enum Event : uint8_t { FAIL, TIMEOUT, GOOD, LIBRARY_REFUSES, ADAPTER_CONFIG, ADAPTER_PARAM,
+                         ADAPTER_REFUSES_WRITE, PROBE_FAILS, PROBE_GOOD };
+  struct Step { Event event; uint8_t failures; bool offline; };
+  const Step steps[] = {
+      {FAIL, 1U, false}, {FAIL, 2U, false}, {FAIL, 3U, false}, {FAIL, 4U, false},
+      {GOOD, 0U, false}, {FAIL, 1U, false}, {FAIL, 2U, false}, {FAIL, 3U, false},
+      {FAIL, 4U, false}, {TIMEOUT, 5U, true}, {FAIL, 6U, true}, {GOOD, 0U, false},
+      {FAIL, 1U, false}, {FAIL, 2U, false}, {FAIL, 3U, false}, {FAIL, 4U, false},
+      {LIBRARY_REFUSES, 4U, false}, {ADAPTER_CONFIG, 4U, false}, {ADAPTER_PARAM, 4U, false},
+      {ADAPTER_REFUSES_WRITE, 4U, false}, {PROBE_FAILS, 4U, false}, {PROBE_GOOD, 4U, false},
+      {FAIL, 5U, true}};
+  FakeBus bus;
+  ADS1115::ADS1115 dev;
+  Config cfg = makeConfig(bus);
+  cfg.offlineThreshold = 5U;
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  for (const Step& step : steps) {
+    bus.nowMs += 7U;
+    resetIoCounters(bus);
+    const uint32_t good = dev.totalSuccess();
+    const uint32_t bad = dev.totalFailures();
+    const uint32_t lastOk = dev.lastOkMs();
+    const uint32_t lastError = dev.lastErrorMs();
+    const Err lastCode = dev.lastError().code;
+    uint16_t word = 0;
+    bool counts = false;
+    bool sends = true;
+    switch (step.event) {
+      case FAIL:
+      case TIMEOUT:
+        bus.readStatus = Status::Error(step.event == FAIL ? Err::I2C_ERROR : Err::I2C_TIMEOUT,
+                                       "transfer", -9);
+        TEST_ASSERT_FALSE(dev.readConfig(word).ok());
+        counts = true;
+        break;
+      case GOOD:
+        TEST_ASSERT_TRUE(dev.readConfig(word).ok());
+        counts = true;
+        break;
+      case LIBRARY_REFUSES:
+        TEST_ASSERT_TRUE(dev.readRegister16(4U, word).is(Err::INVALID_PARAM));
+        sends = false;
+        break;
+      case ADAPTER_CONFIG:
+        bus.readStatus = Status::Error(Err::INVALID_CONFIG, "adapter", -10);
+        TEST_ASSERT_TRUE(dev.readConfig(word).is(Err::INVALID_CONFIG));
+        break;
+      case ADAPTER_PARAM:
+        bus.readStatus = Status::Error(Err::INVALID_PARAM, "adapter", -11);
+        TEST_ASSERT_TRUE(dev.readConfig(word).is(Err::INVALID_PARAM));
+        break;
+      case ADAPTER_REFUSES_WRITE:
+        for (uint8_t i = 0; i < 2U; ++i) {
+          const Err code = i == 0U ? Err::INVALID_CONFIG : Err::INVALID_PARAM;
+          bus.writeStatus = Status::Error(code, "adapter", -12);
+          const Status st = dev.setGain(Gain::FSR_1_024V);
+          TEST_ASSERT_TRUE(st.is(code));
+          TEST_ASSERT_EQUAL_INT32(-12, st.detail);
+        }
+        TEST_ASSERT_FALSE(dev.hardwareConfigDirty());
+        break;
+      case PROBE_FAILS:
+        bus.readStatus = Status::Error(Err::I2C_NACK_ADDR, "probe", -13);
+        TEST_ASSERT_TRUE(dev.probe().is(Err::DEVICE_NOT_FOUND));
+        break;
+      case PROBE_GOOD:
+        TEST_ASSERT_TRUE(dev.probe().ok());
+        break;
+    }
+    TEST_ASSERT_EQUAL(sends, bus.readCalls + bus.writeCalls != 0U);
+    TEST_ASSERT_EQUAL_UINT8(step.failures, dev.consecutiveFailures());
+    TEST_ASSERT_EQUAL(step.offline, dev.state() == DriverState::OFFLINE);
+    if (!counts) {
+      TEST_ASSERT_EQUAL_UINT32(good, dev.totalSuccess());
+      TEST_ASSERT_EQUAL_UINT32(bad, dev.totalFailures());
+      TEST_ASSERT_EQUAL_UINT32(lastOk, dev.lastOkMs());
+      TEST_ASSERT_EQUAL_UINT32(lastError, dev.lastErrorMs());
+      TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(lastCode),
+                              static_cast<uint8_t>(dev.lastError().code));
+    }
+  }
+}
+
+// M2#9: a direct setter gives up VERIFIED until a verified replay.
+void test_typed_setters_drop_trust_until_a_verified_replay() {
+  for (uint8_t call = 0; call < 3U; ++call) {
+    FakeBus bus;
+    ADS1115::ADS1115 dev;
+    TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+    AppliedProfileSnapshot before;
+    TEST_ASSERT_TRUE(dev.getAppliedProfile(before).ok());
+    const Status st = call == 0U   ? dev.setGain(Gain::FSR_1_024V)
+                      : call == 1U ? dev.setThresholds(-10, 20)
+                                   : dev.writeConfig(0x5583U);
+    TEST_ASSERT_TRUE(st.ok());
+    AppliedProfileSnapshot after;
+    TEST_ASSERT_TRUE(dev.getAppliedProfile(after).ok());
+    assertTrust(dev, ConfigurationState::UNKNOWN);
+    TEST_ASSERT_EQUAL_UINT32(before.generation, after.generation);
+    assertDeviceProfilesEqual(before.profile, after.profile);
+    TEST_ASSERT_FALSE(dev.hardwareConfigDirty());
+    resetIoCounters(bus);
+    OperationToken token;
+    TEST_ASSERT_TRUE(dev.startRead(ChannelRequest{}, bus.nowMs, bus.nowMs + 100U, token)
+                         .is(Err::CONFIG_UNKNOWN));
+    assertNoIoSince(bus, 0U, 0U);
+    TEST_ASSERT_TRUE(dev.recover().ok());
+    assertTrust(dev, ConfigurationState::VERIFIED);
+    TEST_ASSERT_TRUE(
+        dev.startRead(ChannelRequest{}, bus.nowMs, bus.nowMs + 100U, token).inProgress());
+  }
+}
+
+// M2#9: probe() observes only.
+void test_probe_changes_neither_trust_nor_dirty_state() {
+  unsigned char before[sizeof(ADS1115::ADS1115)];
+  for (uint8_t dirty = 0; dirty < 2U; ++dirty) {
+    for (uint8_t fails = 0; fails < 2U; ++fails) {
+      FakeBus bus;
+      ADS1115::ADS1115 dev;
+      TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+      if (dirty != 0U) {
+        TEST_ASSERT_TRUE(dev.writeRegister16(cmd::REG_HI_THRESH, 0x1111U).ok());
+      }
+      bus.readStatus = fails != 0U ? Status::Error(Err::I2C_TIMEOUT, "probe", -4) : Status::Ok();
+      std::memcpy(before, static_cast<const void*>(&dev), sizeof(before));
+      TEST_ASSERT_EQUAL(fails == 0U, dev.probe().ok());
+      TEST_ASSERT_EQUAL_MEMORY(before, static_cast<const void*>(&dev), sizeof(before));
+    }
+  }
+}
+
+// M2#10: a proven NACK of the first write leaves the verified state as it was.
+void test_first_write_nack_keeps_trust() {
+  FakeBus bus;
+  ADS1115::ADS1115 dev;
+  (void)initializeOwnerSafe(dev, bus, makeDeviceProfile());
+  AppliedProfileSnapshot before;
+  TEST_ASSERT_TRUE(dev.getAppliedProfile(before).ok());
+  resetIoCounters(bus);
+  bus.failWriteOnCall = 1U;
+  bus.failWriteStatus = Status::Error(Err::I2C_NACK_ADDR, "nack", -31);
+  DeviceProfile candidate = makeDeviceProfile();
+  candidate.defaultGain = Gain::FSR_4_096V;
+  OperationToken token;
+  TEST_ASSERT_TRUE(dev.startApplyProfile(candidate, 200U, 900U, token).inProgress());
+  TEST_ASSERT_TRUE(dev.poll(200U, 3U).done);
+  OperationResult result;
+  TEST_ASSERT_TRUE(dev.takeResult(token, result).ok());
+  TEST_ASSERT_TRUE(result.status.is(Err::I2C_NACK_ADDR));
+  TEST_ASSERT_EQUAL_INT32(-31, result.status.detail);
+  TEST_ASSERT_FALSE(result.hardwareStateUncertain);
+  TEST_ASSERT_FALSE(dev.hardwareConfigDirty());
+  AppliedProfileSnapshot after;
+  TEST_ASSERT_TRUE(dev.getAppliedProfile(after).ok());
+  assertTrust(dev, ConfigurationState::VERIFIED);
+  TEST_ASSERT_EQUAL_UINT32(before.generation, after.generation);
+  assertDeviceProfilesEqual(before.profile, after.profile);
+  assertNoIoSince(bus, 1U, 0U);
+  TEST_ASSERT_TRUE(dev.startRead(ChannelRequest{}, 300U, 900U, token).inProgress());
+}
+
+// M2#10: the limit after one, two and three good writes of an apply.
+void test_apply_deadline_after_each_write_leaves_unknown_state() {
+  for (uint8_t good = 1; good <= 3U; ++good) {
+    FakeBus bus;
+    ADS1115::ADS1115 dev;
+    (void)initializeOwnerSafe(dev, bus, makeDeviceProfile());
+    const uint32_t generation = dev.configurationGeneration();
+    resetIoCounters(bus);
+    OperationToken token;
+    TEST_ASSERT_TRUE(dev.startApplyProfile(makeDeviceProfile(), 200U, 300U, token).inProgress());
+    TEST_ASSERT_FALSE(dev.poll(200U, good).done);
+    const PollResult late = dev.poll(300U, 3U);
+    TEST_ASSERT_TRUE(late.done);
+    TEST_ASSERT_TRUE(late.status.is(Err::TIMEOUT));
+    assertNoIoSince(bus, good, 0U);
+    OperationResult result;
+    TEST_ASSERT_TRUE(dev.takeResult(token, result).ok());
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(OperationState::TIMED_OUT),
+                            static_cast<uint8_t>(result.state));
+    TEST_ASSERT_TRUE(result.hardwareStateUncertain);
+    assertTrust(dev, ConfigurationState::UNKNOWN);
+    assertDirtyDiagnostic(dev, Err::TIMEOUT, 0);
+    TEST_ASSERT_EQUAL_UINT32(generation, dev.configurationGeneration());
+  }
+}
+
+// M2#11: a continuous profile that was written but not verified.
+void test_failed_verification_of_a_continuous_apply_needs_an_idle_preflight() {
+  for (uint8_t read = 1; read <= 3U; ++read) {
+    for (uint8_t mismatch = 0; mismatch < 2U; ++mismatch) {
+      FakeBus bus;
+      ADS1115::ADS1115 dev;
+      (void)initializeOwnerSafe(dev, bus, makeDeviceProfile());
+      AppliedProfileSnapshot before;
+      TEST_ASSERT_TRUE(dev.getAppliedProfile(before).ok());
+      DeviceProfile candidate = makeDeviceProfile();
+      candidate.mode = Mode::CONTINUOUS;
+      resetIoCounters(bus);
+      const uint8_t regs[] = {cmd::REG_LO_THRESH, cmd::REG_HI_THRESH, cmd::REG_CONFIG};
+      if (mismatch != 0U) {
+        bus.readXorMask[regs[read - 1U]] = 0x0020U;
+      } else {
+        bus.failReadOnCall = read;
+        bus.failReadStatus = Status::Error(Err::I2C_BUS, "verify", -41);
+      }
+      OperationToken token;
+      TEST_ASSERT_TRUE(dev.startApplyProfile(candidate, 200U, 900U, token).inProgress());
+      TEST_ASSERT_FALSE(dev.poll(200U, 3U).done);
+      TEST_ASSERT_TRUE(dev.poll(200U, 3U).done);
+      assertNoIoSince(bus, 3U, read);
+      OperationResult result;
+      TEST_ASSERT_TRUE(dev.takeResult(token, result).ok());
+      TEST_ASSERT_TRUE(result.status.is(mismatch != 0U ? Err::READBACK_MISMATCH : Err::I2C_BUS));
+      TEST_ASSERT_FALSE(result.sampleValid);
+      TEST_ASSERT_TRUE(result.hardwareStateUncertain);
+      assertDirtyDiagnostic(dev, result.status.code, result.status.detail);
+      AppliedProfileSnapshot after;
+      TEST_ASSERT_TRUE(dev.getAppliedProfile(after).ok());
+      TEST_ASSERT_EQUAL_UINT32(before.generation, after.generation);
+      assertDeviceProfilesEqual(before.profile, after.profile);
+
+      // Even a chip that now looks idle is stopped and given its 140 ms.
+      resetIoCounters(bus);
+      bus.reg[cmd::REG_CONFIG] = 0x8583U;
+      TEST_ASSERT_TRUE(dev.startConversion().is(Err::BUSY));
+      TEST_ASSERT_TRUE(dev.startRecover(300U, 1300U, token).inProgress());
+      TEST_ASSERT_FALSE(dev.poll(300U, 3U).done);
+      TEST_ASSERT_FALSE(dev.poll(301U, 3U).done);
+      TEST_ASSERT_FALSE(dev.poll(440U, 3U).done);
+      assertNoIoSince(bus, 1U, 1U);
+      while (!dev.poll(441U, 3U).done) {
+      }
+      TEST_ASSERT_TRUE(dev.takeResult(token, result).ok());
+      TEST_ASSERT_TRUE(result.status.ok());
+    }
+  }
+}
+
+// M2#12: each wait on its own over the 32-bit wrap: armed at 0xFFFFFFFA, polled
+// before the wrap, one tick early and in time.
+static void assertWaitAcrossWrap(ADS1115::ADS1115& dev, FakeBus& bus, uint32_t waitMs) {
+  const uint32_t armMs = 0xFFFFFFFAU;
+  const uint32_t writes = bus.writeCalls;
+  const uint32_t reads = bus.readCalls;
+  TEST_ASSERT_FALSE(dev.poll(armMs, 1U).done);
+  TEST_ASSERT_FALSE(dev.poll(armMs + 1U, 1U).done);
+  TEST_ASSERT_FALSE(dev.poll(armMs + waitMs - 1U, 1U).done);
+  assertNoIoSince(bus, writes, reads);
+  const PollResult due = dev.poll(armMs + waitMs, 1U);
+  TEST_ASSERT_TRUE(due.done || bus.readCalls == reads + 1U);
+}
+
+void test_every_wait_works_across_the_clock_wrap() {
+  const uint32_t startMs = 0xFFFFFF00U;
+  const uint32_t deadlineMs = startMs + 5000U;
+  OperationToken token;
+  {
+    FakeBus bus;  // conversion wait of a read
+    ADS1115::ADS1115 dev;
+    (void)initializeOwnerSafe(dev, bus, makeDeviceProfile(), startMs - 1000U);
+    TEST_ASSERT_TRUE(dev.startRead(ChannelRequest{}, startMs, deadlineMs, token).inProgress());
+    TEST_ASSERT_FALSE(dev.poll(startMs, 1U).done);
+    assertWaitAcrossWrap(dev, bus, 10U);
+  }
+  {
+    FakeBus bus;  // readiness retry of a read
+    ADS1115::ADS1115 dev;
+    (void)initializeOwnerSafe(dev, bus, makeDeviceProfile(), startMs - 1000U);
+    TEST_ASSERT_TRUE(dev.startRead(ChannelRequest{}, startMs, deadlineMs, token).inProgress());
+    TEST_ASSERT_FALSE(dev.poll(startMs, 1U).done);
+    TEST_ASSERT_FALSE(dev.poll(startMs, 1U).done);
+    bus.configReadXorMask = cmd::MASK_OS;
+    TEST_ASSERT_FALSE(dev.poll(0xFFFFFFFAU, 1U).done);
+    const uint32_t reads = bus.readCalls;
+    TEST_ASSERT_FALSE(dev.poll(0xFFFFFFFBU, 1U).done);
+    TEST_ASSERT_EQUAL_UINT32(reads, bus.readCalls);
+    TEST_ASSERT_FALSE(dev.poll(0xFFFFFFFCU, 1U).done);
+    TEST_ASSERT_EQUAL_UINT32(reads + 1U, bus.readCalls);
+    TEST_ASSERT_FALSE(dev.poll(0xFFFFFFFFU, 1U).done);
+    TEST_ASSERT_EQUAL_UINT32(reads + 2U, bus.readCalls);
+    TEST_ASSERT_FALSE(dev.poll(0U, 1U).done);
+    TEST_ASSERT_EQUAL_UINT32(reads + 2U, bus.readCalls);
+    TEST_ASSERT_FALSE(dev.poll(1U, 1U).done);
+    TEST_ASSERT_EQUAL_UINT32(reads + 3U, bus.readCalls);
+  }
+  {
+    FakeBus bus;  // quiet interval after a cancel
+    ADS1115::ADS1115 dev;
+    (void)initializeOwnerSafe(dev, bus, makeDeviceProfile(), startMs - 1000U);
+    TEST_ASSERT_TRUE(dev.startRead(ChannelRequest{}, startMs, deadlineMs, token).inProgress());
+    TEST_ASSERT_FALSE(dev.poll(startMs, 1U).done);
+    (void)dev.cancelActiveOperation();
+    assertWaitAcrossWrap(dev, bus, 140U);
+  }
+  for (uint8_t busyRetry = 0; busyRetry < 2U; ++busyRetry) {
+    FakeBus bus;  // idle preflight, and its retry of 18 ms while OS stays busy
+    bus.reg[cmd::REG_CONFIG] = 0x0483U;
+    ADS1115::ADS1115 dev;
+    TEST_ASSERT_TRUE(dev.bind(makeDriverConfig(bus), makeDeviceProfile()).ok());
+    TEST_ASSERT_TRUE(dev.startInitialize(startMs, deadlineMs, token).inProgress());
+    TEST_ASSERT_FALSE(dev.poll(startMs, 1U).done);
+    TEST_ASSERT_FALSE(dev.poll(startMs, 1U).done);
+    if (busyRetry != 0U) {
+      bus.configReadXorMask = cmd::MASK_OS;
+      TEST_ASSERT_FALSE(dev.poll(startMs, 1U).done);
+      TEST_ASSERT_FALSE(dev.poll(startMs + 140U, 1U).done);
+    }
+    assertWaitAcrossWrap(dev, bus, busyRetry != 0U ? 18U : 140U);
+  }
+  {
+    FakeBus bus;  // shutdown of a verified continuous profile, own rate
+    ADS1115::ADS1115 dev;
+    DeviceProfile profile = makeDeviceProfile();
+    profile.mode = Mode::CONTINUOUS;
+    (void)initializeOwnerSafe(dev, bus, profile, startMs - 1000U);
+    TEST_ASSERT_TRUE(dev.startShutdown(startMs, deadlineMs, token).inProgress());
+    TEST_ASSERT_FALSE(dev.poll(startMs, 1U).done);
+    assertWaitAcrossWrap(dev, bus, 10U);
+  }
+}
+
+// M2#12: token, generation (both commit paths) and sample sequence skip zero.
+void test_identities_skip_zero_at_rollover() {
+  FakeBus bus;
+  ADS1115::ADS1115 dev;
+  (void)initializeOwnerSafe(dev, bus, makeDeviceProfile());
+  dev._nextOperationToken = UINT32_MAX;
+  dev._configGeneration = UINT32_MAX;
+  dev._sampleSequence = UINT32_MAX;
+  OperationToken token;
+  uint32_t nowMs = 1000U;
+  for (uint8_t pass = 0; pass < 2U; ++pass) {
+    dev._configGeneration = UINT32_MAX;
+    TEST_ASSERT_TRUE((pass == 0U ? dev.startRead(ChannelRequest{}, nowMs, nowMs + 900U, token)
+                                 : dev.startApplyProfile(makeDeviceProfile(), nowMs, nowMs + 900U,
+                                                         token)).inProgress());
+    TEST_ASSERT_EQUAL_UINT32(pass == 0U ? UINT32_MAX : 1U, token.value);
+    while (!dev.poll(nowMs, 3U).done) {
+      nowMs++;
+    }
+    TEST_ASSERT_EQUAL_UINT32(1U, dev.configurationGeneration());
+    OperationResult result;
+    TEST_ASSERT_TRUE(dev.takeResult(OperationToken{}, result).is(Err::TOKEN_MISMATCH));
+    TEST_ASSERT_TRUE(dev.takeResult(token, result).ok());
+    TEST_ASSERT_TRUE(result.status.ok());
+    if (pass == 0U) {
+      TEST_ASSERT_EQUAL_UINT32(1U, result.sample.sequence);
+      TEST_ASSERT_EQUAL_UINT32(1U, result.sample.configGeneration);
+    }
+    TEST_ASSERT_TRUE(dev.takeResult(token, result).is(Err::RESULT_NOT_AVAILABLE));
+  }
+}
+
+// M2#13: a chip found converting at initialize, by either bit alone.
+void test_initialize_stops_a_converting_chip_first() {
+  struct Case { uint16_t config; bool preflight; };
+  const Case cases[] = {{0x0583U, true}, {0x8483U, true}, {0x0483U, true}, {0x8583U, false}};
+  for (const Case& c : cases) {
+    FakeBus bus;
+    bus.reg[cmd::REG_CONFIG] = c.config;
+    ADS1115::ADS1115 dev;
+    TEST_ASSERT_TRUE(dev.bind(makeDriverConfig(bus), makeDeviceProfile()).ok());
+    OperationToken token;
+    TEST_ASSERT_TRUE(dev.startInitialize(0U, 1000U, token).inProgress());
+    TEST_ASSERT_FALSE(dev.poll(0U, 2U).done);
+    assertNoIoSince(bus, 1U, 1U);
+    if (!c.preflight) {
+      TEST_ASSERT_EQUAL_UINT8(cmd::REG_LO_THRESH, bus.lastWriteReg);
+      continue;
+    }
+    TEST_ASSERT_EQUAL_UINT8(cmd::REG_CONFIG, bus.lastWriteReg);
+    TEST_ASSERT_EQUAL_HEX16(0x4583U, bus.lastWriteValue);  // single shot, no start
+    TEST_ASSERT_FALSE(dev.poll(5U, 3U).done);
+    TEST_ASSERT_FALSE(dev.poll(144U, 3U).done);
+    assertNoIoSince(bus, 1U, 1U);
+    TEST_ASSERT_FALSE(dev.poll(145U, 1U).done);
+    assertNoIoSince(bus, 1U, 2U);
+    TEST_ASSERT_FALSE(dev.poll(145U, 1U).done);
+    TEST_ASSERT_EQUAL_UINT8(cmd::REG_LO_THRESH, bus.lastWriteReg);
+  }
+}
+
+// M2#14: an address change needs a new bind.
+void test_apply_refuses_another_legal_address() {
+  FakeBus bus;
+  ADS1115::ADS1115 dev;
+  (void)initializeOwnerSafe(dev, bus, makeDeviceProfile());
+  AppliedProfileSnapshot before;
+  TEST_ASSERT_TRUE(dev.getAppliedProfile(before).ok());
+  resetIoCounters(bus);
+  DeviceProfile candidate = makeDeviceProfile();
+  candidate.i2cAddress = 0x49U;
+  OperationToken token;
+  token.value = 55U;
+  TEST_ASSERT_TRUE(dev.startApplyProfile(candidate, 200U, 900U, token).is(Err::INVALID_PARAM));
+  TEST_ASSERT_FALSE(token.valid());
+  candidate.i2cAddress = 0x4CU;
+  TEST_ASSERT_TRUE(dev.startApplyProfile(candidate, 200U, 900U, token).is(Err::INVALID_CONFIG));
+  TEST_ASSERT_FALSE(dev.jobActive());
+  TEST_ASSERT_FALSE(dev.terminalResultAvailable());
+  AppliedProfileSnapshot after;
+  TEST_ASSERT_TRUE(dev.getAppliedProfile(after).ok());
+  assertDeviceProfilesEqual(before.profile, after.profile);
+  assertDeviceProfilesEqual(before.profile, dev._desiredProfile);
+  TEST_ASSERT_EQUAL_UINT32(before.generation, after.generation);
+  assertTrust(dev, ConfigurationState::VERIFIED);
+  assertNoIoSince(bus, 0U, 0U);
+  candidate.i2cAddress = 0x48U;
+  TEST_ASSERT_TRUE(dev.startApplyProfile(candidate, 200U, 900U, token).inProgress());
+}
+
+// M2#15: purpose, queue, order and sign bits on their own.
+void test_comparator_profile_matrix() {
+  struct Case { uint8_t use; ComparatorQueue queue; int16_t low; int16_t high; bool valid; };
+  const ComparatorQueue on = ComparatorQueue::ASSERT_1;
+  const ComparatorQueue off = ComparatorQueue::DISABLE;
+  const Case cases[] = {
+      {0U, off, -32768, 32767, true}, {0U, off, 10, 10, true},     {0U, on, -5, 5, false},
+      {0U, ComparatorQueue::ASSERT_4, -5, 5, false},
+      {1U, on, -5, 5, true},          {1U, on, -10, -5, true},     {1U, on, 9, 10, true},
+      {1U, off, -5, 5, false},        {1U, on, 5, 5, false},       {1U, on, 5, -5, false},
+      {1U, on, 0, -32768, false},     {1U, on, -5, -10, false},    {1U, on, 20, 10, false},
+      {2U, on, 0, -32768, true},      {2U, on, 32767, -1, true},   {2U, off, 0, -32768, false},
+      {2U, on, -1, -32768, false},    {2U, on, 0, 0, false},       {2U, on, 0, 32767, false},
+      {3U, on, -5, 5, false},         {255U, off, -5, 5, false}};
+  for (const Case& c : cases) {
+    ComparatorProfile profile;
+    profile.use = static_cast<ComparatorUse>(c.use);
+    profile.queue = c.queue;
+    profile.lowThreshold = c.low;
+    profile.highThreshold = c.high;
+    TEST_ASSERT_TRUE(
+        validateComparatorProfile(profile).is(c.valid ? Err::OK : Err::INVALID_CONFIG));
+  }
+}
+
+// M2#15: refused direct thresholds change nothing. The valid controls keep the
+// ready pattern apart from ordered pairs.
+void test_set_thresholds_refuses_unordered_pairs() {
+  unsigned char before[sizeof(ADS1115::ADS1115)];
+  FakeBus bus;
+  ADS1115::ADS1115 dev;
+  TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+  resetIoCounters(bus);
+  std::memcpy(before, static_cast<const void*>(&dev), sizeof(before));
+  const int16_t refused[][2] = {{0, 0}, {5, 5}, {5, 4}, {-4, -5}, {0, -1}, {0, -32768},
+                                {32767, -32768}, {-32768, -32768}, {32767, 32767}};
+  for (const auto& pair : refused) {
+    TEST_ASSERT_TRUE(dev.setThresholds(pair[0], pair[1]).is(Err::INVALID_PARAM));
+    TEST_ASSERT_EQUAL_MEMORY(before, static_cast<const void*>(&dev), sizeof(before));
+  }
+  assertNoIoSince(bus, 0U, 0U);
+  TEST_ASSERT_TRUE(dev.setThresholds(-1, 0).ok());
+  TEST_ASSERT_FALSE(dev.isConversionReadyModeEnabled());
+  TEST_ASSERT_TRUE(dev.setThresholds(-32768, 32767).ok());
+}
+
+// D-005: all eight inputs, AIN1-AIN3 included, through the owner read.
+void test_owner_read_uses_every_multiplexer_code() {
+  const uint16_t words[] = {0x8583U, 0x9583U, 0xA583U, 0xB583U,
+                            0xC583U, 0xD583U, 0xE583U, 0xF583U};
+  FakeBus bus;
+  ADS1115::ADS1115 dev;
+  (void)initializeOwnerSafe(dev, bus, makeDeviceProfile());
+  uint32_t nowMs = 1000U;
+  for (uint8_t code = 0; code < 8U; ++code) {
+    ChannelRequest request;
+    request.channelId = static_cast<uint16_t>(700U + code);
+    request.mux = static_cast<Mux>(code);
+    bus.reg[cmd::REG_CONVERSION] = static_cast<uint16_t>(0x0100U + code);
+    OperationToken token;
+    TEST_ASSERT_TRUE(dev.startRead(request, nowMs, nowMs + 100U, token).inProgress());
+    TEST_ASSERT_FALSE(dev.poll(nowMs, 1U).done);
+    TEST_ASSERT_EQUAL_HEX16(words[code], bus.lastWriteValue);
+    while (!dev.poll(nowMs, 3U).done) {
+      nowMs++;
+    }
+    OperationResult result;
+    TEST_ASSERT_TRUE(dev.takeResult(token, result).ok());
+    TEST_ASSERT_TRUE(result.sampleValid);
+    TEST_ASSERT_EQUAL_UINT8(code, static_cast<uint8_t>(result.sample.mux));
+    TEST_ASSERT_EQUAL_UINT16(700U + code, result.sample.channelId);
+    TEST_ASSERT_EQUAL_INT16(0x0100 + code, result.sample.rawCode);
+  }
+  TEST_ASSERT_EQUAL_UINT8(2U, static_cast<uint8_t>(Mux::AIN1_AIN3));
+  TEST_ASSERT_EQUAL_INT8(1, positiveInput(Mux::AIN1_AIN3));
+  TEST_ASSERT_EQUAL_INT8(3, negativeInput(Mux::AIN1_AIN3));
+}
+
+struct SharedFakeBus {
+  FakeBus chip[2];
+  uint8_t wrongAddress = 0;
+};
+
+static FakeBus& chipAt(SharedFakeBus& bus, uint8_t address) {
+  if (address != 0x48U && address != 0x49U) {
+    bus.wrongAddress++;
+  }
+  return bus.chip[address & 1U];
+}
+
+Status sharedWrite(uint8_t address, const uint8_t* data, size_t len, uint32_t timeoutMs,
+                   void* user) {
+  return fakeWrite(address, data, len, timeoutMs, &chipAt(*static_cast<SharedFakeBus*>(user), address));
+}
+
+Status sharedWriteRead(uint8_t address, const uint8_t* tx, size_t txLen, uint8_t* rx,
+                       size_t rxLen, uint32_t timeoutMs, void* user) {
+  return fakeWriteRead(address, tx, txLen, rx, rxLen, timeoutMs,
+                       &chipAt(*static_cast<SharedFakeBus*>(user), address));
+}
+
+// M1#11 = M2#16 (D15): two live drivers on one bus, one of them in trouble.
+void test_two_live_drivers_on_one_bus_stay_independent() {
+  SharedFakeBus bus;
+  bus.chip[0].reg[cmd::REG_CONVERSION] = 0x1111U;
+  bus.chip[1].reg[cmd::REG_CONVERSION] = 0x7222U;
+  ADS1115::ADS1115 dev[2];
+  OperationToken token[2];
+  OperationResult result;
+  for (uint8_t i = 0; i < 2U; ++i) {
+    DriverConfig cfg;
+    cfg.i2cWrite = sharedWrite;
+    cfg.i2cWriteRead = sharedWriteRead;
+    cfg.i2cUser = &bus;
+    cfg.transferTimeoutMs = 10U + i;
+    DeviceProfile profile = makeDeviceProfile();
+    profile.i2cAddress = static_cast<uint8_t>(0x48U + i);
+    profile.defaultGain = i == 0U ? Gain::FSR_4_096V : Gain::FSR_0_256V;
+    profile.dataRate = i == 0U ? DataRate::SPS_860 : DataRate::SPS_8;
+    TEST_ASSERT_TRUE(dev[i].bind(cfg, profile).ok());
+    TEST_ASSERT_TRUE(dev[i].startInitialize(i * 1000000U, i * 1000000U + 500U, token[i]).inProgress());
+  }
+  for (uint8_t step = 0; step < 7U; ++step) {
+    TEST_ASSERT_EQUAL(step == 6U, dev[0].poll(0U, 1U).done);
+    TEST_ASSERT_EQUAL(step == 6U, dev[1].poll(1000000U, 1U).done);
+  }
+  // Token numbers belong to one object, so equal numbers are fine.
+  TEST_ASSERT_TRUE(dev[0].takeResult(token[0], result).ok());
+  TEST_ASSERT_TRUE(result.status.ok());
+  TEST_ASSERT_TRUE(dev[1].terminalResultAvailable());
+  TEST_ASSERT_TRUE(dev[1].takeResult(token[1], result).ok());
+  TEST_ASSERT_EQUAL_HEX16(0x43E3U, bus.chip[0].lastWriteValue);
+  TEST_ASSERT_EQUAL_HEX16(0x4B03U, bus.chip[1].lastWriteValue);
+
+  // Device 1 fails with an unknown effect while device 0 converts.
+  ChannelRequest request[2];
+  request[0].channelId = 1U;
+  request[0].mux = Mux::AIN1_GND;
+  request[0].gain = Gain::FSR_4_096V;
+  request[1].channelId = 2U;
+  request[1].mux = Mux::AIN2_AIN3;
+  request[1].gain = Gain::FSR_0_256V;
+  bus.chip[1].failWriteOnCall = bus.chip[1].writeCalls + 1U;
+  bus.chip[1].applyFailedWrite = true;
+  bus.chip[1].failWriteStatus = Status::Error(Err::I2C_TIMEOUT, "chip 1", -61);
+  TEST_ASSERT_TRUE(dev[0].startRead(request[0], 600U, 700U, token[0]).inProgress());
+  TEST_ASSERT_TRUE(dev[1].startRead(request[1], 1000600U, 1001600U, token[1]).inProgress());
+  TEST_ASSERT_FALSE(dev[0].poll(600U, 1U).done);
+  TEST_ASSERT_TRUE(dev[1].poll(1000600U, 1U).status.is(Err::I2C_TIMEOUT));
+  TEST_ASSERT_FALSE(dev[0].poll(601U, 1U).done);
+  TEST_ASSERT_FALSE(dev[1].poll(1000601U, 1U).done);
+  TEST_ASSERT_TRUE(dev[0].poll(604U, 3U).done);
+  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(OperationState::RECONCILING),
+                          static_cast<uint8_t>(dev[1].operationState()));
+  TEST_ASSERT_TRUE(dev[1].poll(1000741U, 1U).done);
+  assertTrust(dev[0], ConfigurationState::VERIFIED);
+  assertTrust(dev[1], ConfigurationState::UNKNOWN);
+  TEST_ASSERT_FALSE(dev[0].hardwareConfigDirty());
+  assertDirtyDiagnostic(dev[1], Err::I2C_TIMEOUT, -61);
+  TEST_ASSERT_EQUAL_UINT32(0U, dev[0].totalFailures());
+  TEST_ASSERT_EQUAL_UINT32(1U, dev[1].totalFailures());
+  TEST_ASSERT_TRUE(dev[0].lastError().ok());
+  TEST_ASSERT_TRUE(dev[0].takeResult(token[0], result).ok());
+  TEST_ASSERT_TRUE(result.sampleValid);
+  TEST_ASSERT_EQUAL_INT16(0x1111, result.sample.rawCode);
+  TEST_ASSERT_EQUAL_UINT16(1U, result.sample.channelId);
+  TEST_ASSERT_TRUE(dev[1].takeResult(token[1], result).ok());
+  TEST_ASSERT_FALSE(result.sampleValid);
+
+  // Device 1 recovers alone, device 0 keeps reading and is cancelled later.
+  const uint32_t chip0Writes = bus.chip[0].writeCalls;
+  TEST_ASSERT_TRUE(dev[1].startRecover(1000800U, 1002800U, token[1]).inProgress());
+  uint32_t nowMs = 1000800U;
+  while (!dev[1].poll(nowMs, 1U).done) {
+    nowMs++;
+  }
+  TEST_ASSERT_TRUE(dev[1].takeResult(token[1], result).ok());
+  TEST_ASSERT_TRUE(result.status.ok());
+  TEST_ASSERT_EQUAL_UINT32(chip0Writes, bus.chip[0].writeCalls);
+  TEST_ASSERT_EQUAL_UINT32(2U, dev[0].configurationGeneration());
+  TEST_ASSERT_EQUAL_UINT32(2U, dev[1].configurationGeneration());
+  TEST_ASSERT_TRUE(dev[0].startRead(request[0], 800U, 900U, token[0]).inProgress());
+  TEST_ASSERT_TRUE(dev[1].startRead(request[1], 1001000U, 1002000U, token[1]).inProgress());
+  TEST_ASSERT_FALSE(dev[0].poll(800U, 1U).done);
+  TEST_ASSERT_FALSE(dev[1].poll(1001000U, 1U).done);
+  (void)dev[0].cancelActiveOperation();
+  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(OperationState::ACTIVE),
+                          static_cast<uint8_t>(dev[1].operationState()));
+  TEST_ASSERT_FALSE(dev[1].poll(1001001U, 3U).done);
+  TEST_ASSERT_TRUE(dev[1].poll(1001141U, 3U).done);
+  TEST_ASSERT_TRUE(dev[1].takeResult(token[1], result).ok());
+  TEST_ASSERT_TRUE(result.sampleValid);
+  TEST_ASSERT_EQUAL_INT16(0x7222, result.sample.rawCode);
+  TEST_ASSERT_EQUAL_UINT32(1U, result.sample.sequence);
+  TEST_ASSERT_EQUAL_HEX16(0xBB03U, bus.chip[1].lastWriteValue);
+  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(OperationState::RECONCILING),
+                          static_cast<uint8_t>(dev[0].operationState()));
+  TEST_ASSERT_EQUAL_UINT8(0x48U, bus.chip[0].lastWriteAddress);
+  TEST_ASSERT_EQUAL_UINT8(0x49U, bus.chip[1].lastWriteAddress);
+  TEST_ASSERT_EQUAL_UINT8(0U, bus.wrongAddress);
+  TEST_ASSERT_TRUE(bus.chip[0].lastWriteTimeoutMs <= 10U);
+  TEST_ASSERT_EQUAL_UINT32(11U, bus.chip[1].lastWriteTimeoutMs);
+}
+
+// Group "unknown_effect" ids 01 to 03, 05, 07, 08 and 09 (D07). This driver proves
+// the state by a verified replay, so recover() stands for the readback.
+void test_vectors_unknown_effect_of_a_setting() {
+  struct Case { Err code; bool applied; bool unknown; bool setAgain; };
+  const Case cases[] = {{Err::I2C_TIMEOUT, true, true, false},
+                        {Err::I2C_TIMEOUT, false, true, false},
+                        {Err::I2C_ERROR, true, true, false},
+                        {Err::I2C_NACK_DATA, false, true, false},
+                        {Err::I2C_TIMEOUT, true, true, true},
+                        {Err::INVALID_PARAM, false, false, false},
+                        {Err::I2C_NACK_ADDR, false, false, false}};
+  for (const Case& c : cases) {
+    FakeBus bus;
+    ADS1115::ADS1115 dev;
+    Config cfg = makeConfig(bus);
+    cfg.cooperativeYield = fakeYieldAdvanceMs;
+    TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+    resetIoCounters(bus);
+    bus.failWriteOnCall = 1U;
+    bus.applyFailedWrite = c.applied;
+    bus.failWriteStatus = Status::Error(c.code, "set B", -71);
+    TEST_ASSERT_TRUE(dev.setGain(Gain::FSR_0_512V).is(c.code));
+    TEST_ASSERT_EQUAL_UINT32(1U, bus.writeCalls);
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Gain::FSR_2_048V),
+                            static_cast<uint8_t>(dev.getGain()));
+    TEST_ASSERT_EQUAL(c.unknown, dev.hardwareConfigDirty());
+    int16_t code = 0;
+    float volts = 9.0f;
+    if (!c.unknown) {
+      TEST_ASSERT_TRUE(dev.readBlocking(code, 200U).ok());
+      TEST_ASSERT_EQUAL_HEX16(0xC583U, bus.lastWriteValue);
+      continue;
+    }
+    TEST_ASSERT_FALSE(dev.readBlocking(code, 200U).ok());
+    TEST_ASSERT_TRUE(dev.readVoltage(volts).is(Err::CONFIG_UNKNOWN));
+    assertNoIoSince(bus, 1U, 0U);
+    uint16_t word = 0;
+    TEST_ASSERT_TRUE(dev.readRegister16(cmd::REG_CONFIG, word).ok());
+    assertTrust(dev, ConfigurationState::UNKNOWN);
+    if (c.setAgain) {
+      DeviceProfile wanted = makeDeviceProfile();
+      wanted.defaultGain = Gain::FSR_0_512V;
+      OperationToken token;
+      TEST_ASSERT_TRUE(
+          dev.startApplyProfile(wanted, bus.nowMs, bus.nowMs + 1000U, token).inProgress());
+      while (!dev.poll(bus.nowMs, 1U).done) {
+        bus.nowMs++;
+      }
+      OperationResult result;
+      TEST_ASSERT_TRUE(dev.takeResult(token, result).ok());
+      TEST_ASSERT_TRUE(result.status.ok());
+    } else {
+      // Id 03: a proof that fails leaves the state unknown.
+      bus.failReadOnCall = bus.readCalls + 1U;
+      TEST_ASSERT_FALSE(dev.recover().ok());
+      TEST_ASSERT_TRUE(dev.readVoltage(volts).is(Err::CONFIG_UNKNOWN));
+      TEST_ASSERT_TRUE(dev.recover().ok());
+    }
+    const uint16_t gainBits = c.setAgain ? 0x0800U : 0x0400U;
+    TEST_ASSERT_EQUAL_HEX16(gainBits, bus.lastWriteValue & cmd::MASK_PGA);
+    TEST_ASSERT_TRUE(dev.readBlocking(code, 200U).ok());
+    TEST_ASSERT_EQUAL_HEX16(gainBits, bus.lastWriteValue & cmd::MASK_PGA);
+  }
+}
+
+// Group "wire_short_read" (D04): the received count, and no data.
+void test_vectors_wire_short_read() {
+  struct Vector { uint8_t asked; uint8_t received; bool ok; };
+  const Vector vectors[] = {{6U, 6U, true}, {6U, 5U, false}, {6U, 0U, false}, {1U, 0U, false},
+                            {2U, 1U, false}};
+  const uint8_t reg = cmd::REG_CONVERSION;
+  for (const Vector& v : vectors) {
+    TwoWire wire;
+    wire._maxReceived = v.received;
+    uint8_t rx[6];
+    std::memset(rx, 0xA5, sizeof(rx));
+    const Status st = transport::wireWriteRead(0x48, &reg, 1U, rx, v.asked, 10U, &wire);
+    TEST_ASSERT_EQUAL(v.ok, st.ok());
+    if (!v.ok) {
+      TEST_ASSERT_TRUE(st.is(Err::I2C_ERROR));
+      TEST_ASSERT_EQUAL_INT32(v.received, st.detail);
+      TEST_ASSERT_EQUAL_HEX8(0xA5, rx[0]);
+    }
+  }
+}
+
+// Group "sample" id 01 (D08): each conversion comes once. In continuous mode
+// readRaw() is documented as the latest value, there the ready flag tells it.
+void test_vectors_each_conversion_is_read_once() {
+  for (uint8_t mode = 0; mode < 2U; ++mode) {
+    FakeBus bus;
+    ADS1115::ADS1115 dev;
+    Config cfg = makeConfig(bus);
+    cfg.mode = mode == 0U ? Mode::SINGLE_SHOT : Mode::CONTINUOUS;
+    TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+    int16_t raw = 77;
+    bool ready = true;
+    for (int16_t conversion = 1; conversion <= 2; ++conversion) {
+      const int16_t before = raw;
+      if (mode == 0U) {
+        TEST_ASSERT_TRUE(dev.readRaw(raw).is(Err::CONVERSION_NOT_READY));
+        TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+        TEST_ASSERT_TRUE(dev.readRaw(raw).is(Err::CONVERSION_NOT_READY));
+      }
+      TEST_ASSERT_TRUE(dev.readConversionReady(ready).ok());
+      TEST_ASSERT_FALSE(ready);
+      TEST_ASSERT_EQUAL_INT16(before, raw);
+      bus.reg[cmd::REG_CONVERSION] = static_cast<uint16_t>(conversion);
+      bus.nowMs += 20U;
+      TEST_ASSERT_TRUE(dev.readConversionReady(ready).ok());
+      TEST_ASSERT_TRUE(ready);
+      TEST_ASSERT_TRUE(dev.readRaw(raw).ok());
+      TEST_ASSERT_EQUAL_INT16(conversion, raw);
+    }
+  }
+}
+
+// D15: two drivers in the same kind of wait at the same time. Each one ends at
+// its own time, with its own reason.
+void test_two_live_drivers_keep_their_own_waits_and_reasons() {
+  SharedFakeBus bus;
+  ADS1115::ADS1115 dev[2];
+  OperationToken token[2];
+  OperationResult result;
+  for (uint8_t i = 0; i < 2U; ++i) {
+    DriverConfig cfg;
+    cfg.i2cWrite = sharedWrite;
+    cfg.i2cWriteRead = sharedWriteRead;
+    cfg.i2cUser = &bus;
+    cfg.transferTimeoutMs = 10U;
+    DeviceProfile profile = makeDeviceProfile();
+    profile.i2cAddress = static_cast<uint8_t>(0x48U + i);
+    profile.dataRate = i == 0U ? DataRate::SPS_128 : DataRate::SPS_8;
+    TEST_ASSERT_TRUE(dev[i].bind(cfg, profile).ok());
+    TEST_ASSERT_TRUE(dev[i].startInitialize(0U, 500U, token[i]).inProgress());
+    while (!dev[i].poll(1U, 3U).done) {
+    }
+    TEST_ASSERT_TRUE(dev[i].takeResult(token[i], result).ok());
+  }
+  // Conversion waits: 10 ms from 101 and 140 ms from 104.
+  TEST_ASSERT_TRUE(dev[0].startRead(ChannelRequest{}, 100U, 200U, token[0]).inProgress());
+  TEST_ASSERT_FALSE(dev[0].poll(100U, 1U).done);
+  TEST_ASSERT_FALSE(dev[0].poll(101U, 1U).done);
+  TEST_ASSERT_TRUE(dev[1].startRead(ChannelRequest{}, 103U, 1000U, token[1]).inProgress());
+  TEST_ASSERT_FALSE(dev[1].poll(103U, 1U).done);
+  TEST_ASSERT_FALSE(dev[1].poll(104U, 1U).done);
+  TEST_ASSERT_FALSE(dev[0].poll(110U, 3U).done);
+  TEST_ASSERT_TRUE(dev[0].poll(111U, 3U).done);
+  TEST_ASSERT_TRUE(dev[0].takeResult(token[0], result).ok());
+  TEST_ASSERT_TRUE(result.sampleValid);
+
+  // Abandon waits: device 1 is cancelled first, device 0 runs into its limit.
+  TEST_ASSERT_TRUE(dev[0].startRead(ChannelRequest{}, 200U, 205U, token[0]).inProgress());
+  TEST_ASSERT_FALSE(dev[0].poll(200U, 1U).done);
+  (void)dev[1].cancelActiveOperation();
+  TEST_ASSERT_TRUE(dev[1].poll(203U, 1U).status.is(Err::CANCELLED));
+  TEST_ASSERT_TRUE(dev[0].poll(205U, 1U).status.is(Err::TIMEOUT));
+  TEST_ASSERT_TRUE(dev[0].poll(206U, 1U).status.is(Err::TIMEOUT));
+  TEST_ASSERT_FALSE(dev[1].poll(342U, 1U).done);
+  TEST_ASSERT_TRUE(dev[1].poll(343U, 1U).done);
+  TEST_ASSERT_FALSE(dev[0].poll(345U, 1U).done);
+  TEST_ASSERT_TRUE(dev[0].poll(346U, 1U).done);
+  TEST_ASSERT_TRUE(dev[0].takeResult(token[0], result).ok());
+  TEST_ASSERT_TRUE(result.status.is(Err::TIMEOUT));
+  TEST_ASSERT_TRUE(dev[1].takeResult(token[1], result).ok());
+  TEST_ASSERT_TRUE(result.status.is(Err::CANCELLED));
+}
+
+// M2#11: the readiness poll finds another profile. The conversion may be of any
+// kind, so a chip that looks idle later still gets the stop and the full wait.
+void test_drift_seen_by_the_readiness_poll_needs_an_idle_preflight() {
+  FakeBus bus;
+  ADS1115::ADS1115 dev;
+  (void)initializeOwnerSafe(dev, bus, makeDeviceProfile());
+  OperationToken token;
+  TEST_ASSERT_TRUE(dev.startRead(ChannelRequest{}, 200U, 900U, token).inProgress());
+  TEST_ASSERT_FALSE(dev.poll(200U, 1U).done);
+  TEST_ASSERT_FALSE(dev.poll(201U, 1U).done);
+  bus.configReadXorMask = cmd::MASK_DR;
+  TEST_ASSERT_TRUE(dev.poll(211U, 1U).status.is(Err::READBACK_MISMATCH));
+  bus.configReadXorMask = 0U;
+  TEST_ASSERT_FALSE(dev.poll(212U, 1U).done);
+  TEST_ASSERT_TRUE(dev.poll(352U, 1U).done);
+  OperationResult result;
+  TEST_ASSERT_TRUE(dev.takeResult(token, result).ok());
+  TEST_ASSERT_TRUE(dev.startConversion().is(Err::BUSY));
+  resetIoCounters(bus);
+  TEST_ASSERT_TRUE(dev.startRecover(400U, 1400U, token).inProgress());
+  TEST_ASSERT_FALSE(dev.poll(400U, 3U).done);
+  TEST_ASSERT_FALSE(dev.poll(401U, 3U).done);
+  TEST_ASSERT_FALSE(dev.poll(540U, 3U).done);
+  assertNoIoSince(bus, 1U, 1U);
+  TEST_ASSERT_FALSE(dev.poll(541U, 1U).done);
+  assertNoIoSince(bus, 1U, 2U);
+}
+
+// Group "sample" ids 04, 05 and 09 (D08): a changed setting or another device
+// drops a waiting value. In continuous mode the running conversion still has the
+// old setting, so the value after it counts first.
+void test_vectors_changed_setting_drops_the_waiting_value() {
+  for (uint8_t mode = 0; mode < 2U; ++mode) {
+    for (uint8_t valueWaits = 0; valueWaits < 2U; ++valueWaits) {
+      FakeBus bus;
+      ADS1115::ADS1115 dev;
+      Config cfg = makeConfig(bus);
+      cfg.mode = mode == 0U ? Mode::SINGLE_SHOT : Mode::CONTINUOUS;
+      TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+      if (mode == 0U) {
+        TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+      }
+      bool ready = false;
+      TEST_ASSERT_TRUE(dev.readConversionReady(ready).ok());
+      bus.nowMs += 20U;
+      TEST_ASSERT_TRUE(dev.readConversionReady(ready).ok());
+      TEST_ASSERT_TRUE(ready);
+      int16_t raw = 0;
+      if (valueWaits == 0U) {
+        TEST_ASSERT_TRUE(dev.readRaw(raw).ok());
+      }
+      TEST_ASSERT_TRUE(dev.setGain(Gain::FSR_0_512V).ok());
+      TEST_ASSERT_TRUE(dev.readConversionReady(ready).ok());
+      TEST_ASSERT_FALSE(ready);
+      if (mode == 0U) {
+        TEST_ASSERT_TRUE(dev.readRaw(raw).is(Err::CONVERSION_NOT_READY));
+        continue;
+      }
+      bus.nowMs += 19U;  // the old conversion has ended, the new one not surely
+      TEST_ASSERT_TRUE(dev.readConversionReady(ready).ok());
+      TEST_ASSERT_FALSE(ready);
+      bus.nowMs += 1U;
+      TEST_ASSERT_TRUE(dev.readConversionReady(ready).ok());
+      TEST_ASSERT_TRUE(ready);
+    }
+  }
+
+  FakeBus bus;
+  ADS1115::ADS1115 dev;
+  TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+  TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+  bus.nowMs += 10U;
+  bool ready = false;
+  TEST_ASSERT_TRUE(dev.readConversionReady(ready).ok());
+  TEST_ASSERT_TRUE(ready);
+  Config other = makeConfig(bus);
+  other.i2cAddress = 0x49U;
+  TEST_ASSERT_TRUE(dev.begin(other).ok());
+  int16_t raw = 5;
+  TEST_ASSERT_TRUE(dev.readRaw(raw).is(Err::CONVERSION_NOT_READY));
+  TEST_ASSERT_EQUAL_INT16(5, raw);
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_example_bus_clear_releases_lines_and_bounds_stuck_clock);
@@ -8885,5 +9865,28 @@ int main() {
   RUN_TEST(test_synchronous_calls_finish_with_the_largest_clock_step);
   RUN_TEST(test_stalled_clock_count_follows_the_clock_step);
   RUN_TEST(test_direct_busy_limit_follows_the_clock_step);
+  RUN_TEST(test_zero_budget_is_silent_at_all_eleven_transfer_states);
+  RUN_TEST(test_poll_never_exceeds_the_transfer_budget);
+  RUN_TEST(test_health_counters_saturate);
+  RUN_TEST(test_vectors_health_counts_only_transfers);
+  RUN_TEST(test_typed_setters_drop_trust_until_a_verified_replay);
+  RUN_TEST(test_probe_changes_neither_trust_nor_dirty_state);
+  RUN_TEST(test_first_write_nack_keeps_trust);
+  RUN_TEST(test_apply_deadline_after_each_write_leaves_unknown_state);
+  RUN_TEST(test_failed_verification_of_a_continuous_apply_needs_an_idle_preflight);
+  RUN_TEST(test_every_wait_works_across_the_clock_wrap);
+  RUN_TEST(test_identities_skip_zero_at_rollover);
+  RUN_TEST(test_initialize_stops_a_converting_chip_first);
+  RUN_TEST(test_apply_refuses_another_legal_address);
+  RUN_TEST(test_comparator_profile_matrix);
+  RUN_TEST(test_set_thresholds_refuses_unordered_pairs);
+  RUN_TEST(test_owner_read_uses_every_multiplexer_code);
+  RUN_TEST(test_two_live_drivers_on_one_bus_stay_independent);
+  RUN_TEST(test_vectors_unknown_effect_of_a_setting);
+  RUN_TEST(test_vectors_wire_short_read);
+  RUN_TEST(test_vectors_each_conversion_is_read_once);
+  RUN_TEST(test_two_live_drivers_keep_their_own_waits_and_reasons);
+  RUN_TEST(test_drift_seen_by_the_readiness_poll_needs_an_idle_preflight);
+  RUN_TEST(test_vectors_changed_setting_drops_the_waiting_value);
   return UNITY_END();
 }

@@ -15,6 +15,7 @@ public:
   uint32_t _beginFrequency = 0;
   uint32_t _clockCalls = 0;
   uint8_t _endResult = 0;
+  size_t _maxReceived = SIZE_MAX;
   bool begin(int, int, uint32_t frequency = 0) {
     ++_beginCalls;
     _beginFrequency = frequency;
@@ -43,7 +44,7 @@ public:
   uint8_t endTransmission(bool = true) { return _endResult; }
 
   size_t requestFrom(uint8_t, size_t len) {
-    _rxLen = len;
+    _rxLen = len < _maxReceived ? len : _maxReceived;
     _rxIdx = 0;
     return _rxLen;
   }
