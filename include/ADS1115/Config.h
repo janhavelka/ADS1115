@@ -13,7 +13,9 @@ namespace ADS1115 {
 /// Perform exactly one externally serialized physical transfer attempt. Do not
 /// hide retry or bus recovery in the callback. The data buffer is valid only
 /// for this call, and lock acquisition plus transfer must honor timeoutMs.
-/// @param addr     I2C device address (7-bit)
+/// @param addr     I2C device address (7-bit). Only ADS1115::generalCallReset()
+///                 passes 0x00; an adapter that serves one fixed device returns
+///                 INVALID_CONFIG for it.
 /// @param data     Pointer to data to write
 /// @param len      Number of bytes to write
 /// @param timeoutMs Maximum time to wait for completion
@@ -51,6 +53,19 @@ using I2cWriteFn = Status (*)(uint8_t addr, const uint8_t* data, size_t len,
 using I2cWriteReadFn = Status (*)(uint8_t addr, const uint8_t* txData, size_t txLen,
                                   uint8_t* rxData, size_t rxLen, uint32_t timeoutMs,
                                   void* user);
+
+/// I2C read callback signature, without a register pointer.
+///
+/// Perform exactly one externally serialized read attempt: START, address with
+/// the read bit, data, STOP. The rules of I2cWriteReadFn apply to the rest.
+/// @param addr     I2C address (7-bit); the driver passes only 0x0C
+/// @param rxData   Pointer to buffer for read data
+/// @param rxLen    Number of bytes to read
+/// @param timeoutMs Maximum time to wait for completion
+/// @param user     Application context from DriverConfig::i2cUser or Config::i2cUser
+/// @return Terminal Status. Report I2C_NACK_ADDR only when it is proven.
+using I2cReadFn = Status (*)(uint8_t addr, uint8_t* rxData, size_t rxLen,
+                             uint32_t timeoutMs, void* user);
 
 /// GPIO read callback signature (for ALERT/RDY pin)
 /// @param pin      GPIO pin number
@@ -127,8 +142,8 @@ enum class ComparatorPolarity : uint8_t {
 /// @brief Comparator latch behavior.
 ///
 /// A latched ALERT/RDY assertion is cleared by reading conversion data, so any
-/// driver conversion read clears it as a side effect. The driver never issues
-/// the SMBus alert response, which is the other documented clear path.
+/// driver conversion read clears it as a side effect. The other clear path is
+/// the SMBus alert response, see ADS1115::readAlertResponse().
 enum class ComparatorLatch : uint8_t {
   NON_LATCHING = 0,  ///< Non-latching (default)
   LATCHING     = 1   ///< Latching
@@ -181,6 +196,7 @@ struct DriverConfig {
   /// Step of the owner clock in 1..100 ms, for example 10 for a 100 Hz tick.
   /// Conversion waits last whole steps that cover the slowest conversion plus one.
   uint32_t clockStepMs = 1;
+  I2cReadFn i2cRead = nullptr; ///< Optional read callback, only for readAlertResponse()
 };
 
 /// @brief Complete desired hardware register profile.
@@ -317,6 +333,9 @@ struct Config {
 
   // === Clock ===
   uint32_t clockStepMs = 1; ///< Step of nowMs in 1..100 ms; see DriverConfig::clockStepMs
+
+  // === SMBus alert (optional) ===
+  I2cReadFn i2cRead = nullptr; ///< Read callback, only for readAlertResponse()
 };
 
 } // namespace ADS1115

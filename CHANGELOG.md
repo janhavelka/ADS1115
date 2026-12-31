@@ -53,6 +53,13 @@ Dates follow the [published GitHub releases](https://github.com/janhavelka/ADS11
 
 ### Added
 
+- `generalCallReset()` sends the general call reset of the data sheet. It resets
+  every device on the bus that supports it, so only the owner of the bus may use
+  it. This driver then needs a recovery, other drivers need
+  `invalidateDeviceState()` and a recovery.
+- `readAlertResponse()` sends the SMBus alert response and returns the address and
+  status bit of the device that answered. It needs the new optional `i2cRead`
+  callback in `DriverConfig` or `Config`.
 - `invalidateDeviceState()` tells the driver, without bus access, that the chip
   may have restarted. Typed reads and direct starts wait for a recovery.
 - `OperationResult::laterStatus` keeps the first later failure beside the first

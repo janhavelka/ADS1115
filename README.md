@@ -413,6 +413,11 @@ or sample a GPIO. Legacy ALERT/RDY support remains an advanced diagnostic path.
 In single-shot mode the driver samples the pin only after the worst-case
 conversion interval. An asserted pin replaces the CONFIG OS read and skips
 that read's config-drift check. Continuous readiness uses elapsed time alone.
+With `ComparatorLatch::LATCHING` an assertion lasts until the conversion data are
+read or an SMBus alert response is answered. When several devices share the
+line, `readAlertResponse()` returns the address of one asserting device, lowest
+address first, and that device releases the line. Repeat it until the line is
+released. It needs the optional `i2cRead` callback.
 ALERT/RDY is open drain and needs a board-selected pull-up. Conversion-ready
 pulses can be short (approximately 8 us in continuous mode), so a reviewed GPIO,
 edge/latch policy, and electrical validation are required before product use.
@@ -446,7 +451,7 @@ clears the dirty state.
 
 Call `invalidateDeviceState()` when the application knows that the chip may have
 lost its settings: after a brown-out or power cycle of its supply, or after
-another bus user sent a general call reset. The driver cannot see such a restart
+another driver or bus user sent a general call reset. The driver cannot see such a restart
 by itself, a restarted chip still answers with its reset values. The call sends
 nothing. Typed reads and direct starts are refused until a successful recovery
 or apply. A driver object that was bound after a restart of the host knows
@@ -523,8 +528,8 @@ compares both tables with the code.
 | §7.3.7 | Comparator: mode, polarity, latch, queue, thresholds | `startApplyProfile()`, `setComparatorMode()`, `setComparatorPolarity()`, `setComparatorLatch()`, `setComparatorQueue()`, `disableComparator()`, `setThresholds()`, `getThresholds()` |
 | §7.3.7 | Clear a latched ALERT/RDY by reading the conversion data | `startRead()`, `readRaw()`, `readLatestRaw()` |
 | §7.3.8 | Conversion-ready output | `startApplyProfile()`, `enableConversionReadyPin()`, `readConversionReady()` |
-| §7.3.9 | SMBus alert response | No call: it needs a read without a register pointer, which the transport callbacks do not offer. |
-| §7.4.1 | Reset by general call 06h | No call: it resets every device on the bus that supports it, so the bus owner sends it. Call `invalidateDeviceState()` afterwards. |
+| §7.3.9 | SMBus alert response, with the optional `i2cRead` callback | `readAlertResponse()` |
+| §7.4.1 | Reset by general call 06h, for every device on the bus that supports it | `generalCallReset()`, then `invalidateDeviceState()` on the other drivers |
 | §7.4.1 | Power-up reset | No call: the application waits about 50 us (§10.1) and then calls `begin()` or `startInitialize()`. |
 | §7.4.2.1 | Single-shot conversion and power-down | `startRead()`, `startConversion()`, `readBlocking()`, `startShutdown()`, `shutdown()` |
 | §7.4.2.2 | Continuous conversion | `startApplyProfile()`, `setMode()`, `readRaw()`, `readLatestRaw()` |
@@ -560,9 +565,11 @@ compares both tables with the code.
    Differential input impedance falls to about 710 kOhm at the +/-0.512 V and
    +/-0.256 V ranges, so buffer high-impedance sources or accept a gain error
    that no readback can detect.
-10. The driver never issues the I2C general-call reset (`0x06` to address `0x00`).
-   The command can reset other devices that implement it. The bus owner must
-   account for all responders before using it (TI SBAS444E §7.5.1.2).
+10. `generalCallReset()` sends the I2C general-call reset (`0x06` to address
+   `0x00`). It resets every device on the bus that implements it, not only this
+   chip. The bus owner must account for all responders before using it, call
+   `invalidateDeviceState()` on the other ADS1115 drivers and recover all reset
+   devices (TI SBAS444E §7.5.1.2). No other driver call sends it.
 
 ## Validation And Reproducibility
 

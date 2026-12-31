@@ -59,6 +59,10 @@ struct FakeBus {
   int16_t tracedLow[8] = {};
   int16_t tracedHigh[8] = {};
   uint8_t tracedPairs = 0;
+  uint32_t generalCalls = 0;
+  uint32_t alertReads = 0;
+  uint8_t alertAnswer = 0;
+  uint32_t lastAlertTimeoutMs = 0;
 };
 
 static_assert(!std::is_copy_constructible<ADS1115::ADS1115>::value,
@@ -157,6 +161,20 @@ Status fakeWrite(uint8_t address, const uint8_t* data, size_t len, uint32_t time
   bus->lastWriteAddress = address;
   bus->lastWriteTimeoutMs = timeoutMs;
   bus->nowMs += bus->writeAdvanceMs;
+  if (address == 0x00U) {
+    if (data == nullptr || len != 1 || data[0] != 0x06U) {
+      return Status::Error(Err::INVALID_PARAM, "invalid fake general call");
+    }
+    bus->generalCalls++;
+    if (bus->writeStatus.ok() || bus->applyFailedWrite) {
+      bus->reg[cmd::REG_CONVERSION] = 0x0000U;
+      bus->reg[cmd::REG_CONFIG] = 0x8583U;
+      bus->reg[cmd::REG_LO_THRESH] = 0x8000U;
+      bus->reg[cmd::REG_HI_THRESH] = 0x7FFFU;
+      bus->modeledConversionActive = false;
+    }
+    return bus->writeStatus;
+  }
   if (data == nullptr || len != 3) {
     return Status::Error(Err::INVALID_PARAM, "invalid fake I2C write");
   }
@@ -233,6 +251,18 @@ Status fakeWriteRead(uint8_t address, const uint8_t* txData, size_t txLen, uint8
     rxData[i] = 0;
   }
   return Status::Ok();
+}
+
+Status fakeRead(uint8_t address, uint8_t* rxData, size_t rxLen, uint32_t timeoutMs,
+                void* user) {
+  FakeBus* bus = static_cast<FakeBus*>(user);
+  bus->alertReads++;
+  bus->lastAlertTimeoutMs = timeoutMs;
+  if (address != 0x0CU || rxData == nullptr || rxLen != 1) {
+    return Status::Error(Err::INVALID_PARAM, "invalid fake alert read");
+  }
+  rxData[0] = bus->alertAnswer;
+  return bus->readStatus;
 }
 
 uint32_t fakeNowMs(void* user) {
@@ -8460,6 +8490,8 @@ void test_refused_calls_leave_the_whole_driver_state_unchanged() {
     check(dev.setDataRate(static_cast<DataRate>(8)));
     check(dev.setMode(static_cast<Mode>(2)));
     check(dev.setThresholds(5, 5));
+    AlertResponse alert;
+    check(dev.readAlertResponse(alert));
     check(dev.setComparatorMode(static_cast<ComparatorMode>(2)));
     check(dev.setComparatorPolarity(static_cast<ComparatorPolarity>(2)));
     check(dev.setComparatorLatch(static_cast<ComparatorLatch>(2)));
@@ -8506,6 +8538,9 @@ void test_command_table_matches_the_data_sheet() {
       CONSTANT(REG_CONFIG, 0x01U, "8.1.1 Table 8-1"),
       CONSTANT(REG_LO_THRESH, 0x02U, "8.1.1 Table 8-1"),
       CONSTANT(REG_HI_THRESH, 0x03U, "8.1.1 Table 8-1"),
+      CONSTANT(GENERAL_CALL_ADDRESS, 0x00U, "7.5.1.2"),
+      CONSTANT(GENERAL_CALL_RESET, 0x06U, "7.5.1.2"),
+      CONSTANT(ALERT_RESPONSE_ADDRESS, 0x0CU, "7.3.9 and Figure 7-11"),
       CONSTANT(CONVERSION_DEFAULT, 0x0000U, "8.1.2"),
       CONSTANT(CONFIG_DEFAULT, 0x8583U, "8.1.3"),
       CONSTANT(LO_THRESH_DEFAULT, 0x8000U, "8.1.4"),
@@ -9237,6 +9272,10 @@ static FakeBus& chipAt(SharedFakeBus& bus, uint8_t address) {
 
 Status sharedWrite(uint8_t address, const uint8_t* data, size_t len, uint32_t timeoutMs,
                    void* user) {
+  if (address == 0x00U) {
+    (void)fakeWrite(address, data, len, timeoutMs, &static_cast<SharedFakeBus*>(user)->chip[1]);
+    return fakeWrite(address, data, len, timeoutMs, &static_cast<SharedFakeBus*>(user)->chip[0]);
+  }
   return fakeWrite(address, data, len, timeoutMs, &chipAt(*static_cast<SharedFakeBus*>(user), address));
 }
 
@@ -9600,6 +9639,185 @@ void test_vectors_changed_setting_drops_the_waiting_value() {
   TEST_ASSERT_EQUAL_INT16(5, raw);
 }
 
+void test_general_call_reset_needs_a_verified_replay() {
+  for (uint8_t mode = 0; mode < 2U; ++mode) {
+    FakeBus bus;
+    bus.modelConversionState = true;
+    ADS1115::ADS1115 dev;
+    TEST_ASSERT_TRUE(dev.generalCallReset().is(Err::NOT_INITIALIZED));
+    DeviceProfile profile = makeDeviceProfile();
+    profile.mode = mode == 0U ? Mode::SINGLE_SHOT : Mode::CONTINUOUS;
+    profile.defaultGain = Gain::FSR_0_512V;
+    profile.comparator.use = ComparatorUse::THRESHOLD;
+    profile.comparator.queue = ComparatorQueue::ASSERT_2;
+    profile.comparator.lowThreshold = -7;
+    profile.comparator.highThreshold = 9;
+    (void)initializeOwnerSafe(dev, bus, profile);
+    if (mode == 0U) {
+      TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+    }
+    resetIoCounters(bus);
+    const uint32_t successes = dev.totalSuccess();
+    const uint32_t generation = dev.configurationGeneration();
+    TEST_ASSERT_TRUE(dev.generalCallReset().ok());
+    TEST_ASSERT_EQUAL_UINT32(1U, bus.generalCalls);
+    TEST_ASSERT_EQUAL_UINT8(0x00U, bus.lastWriteAddress);
+    TEST_ASSERT_EQUAL_UINT32(10U, bus.lastWriteTimeoutMs);
+    assertNoIoSince(bus, 1U, 0U);
+    TEST_ASSERT_EQUAL_UINT32(successes, dev.totalSuccess());
+    TEST_ASSERT_EQUAL_UINT32(generation, dev.configurationGeneration());
+    assertTrust(dev, ConfigurationState::UNKNOWN);
+    assertDirtyDiagnostic(dev, Err::CONFIG_UNKNOWN, 0);
+    bool ready = true;
+    OperationToken token;
+    TEST_ASSERT_TRUE(dev.readConversionReady(ready).is(Err::CONFIG_UNKNOWN));
+    TEST_ASSERT_TRUE(dev.startConversion()
+                         .is(mode == 0U ? Err::BUSY : Err::UNSUPPORTED_OPERATION));
+    TEST_ASSERT_TRUE(dev.startRead(ChannelRequest{}, 300U, 900U, token)
+                         .is(mode == 0U ? Err::BUSY : Err::UNSUPPORTED_OPERATION));
+    assertNoIoSince(bus, 1U, 0U);
+
+    TEST_ASSERT_TRUE(dev.startRecover(300U, 1300U, token).inProgress());
+    TEST_ASSERT_TRUE(dev.generalCallReset().is(Err::BUSY));
+    TEST_ASSERT_EQUAL_UINT32(1U, bus.generalCalls);
+    bus.nowMs = 300U;
+    while (!dev.poll(bus.nowMs, 1U).done) {
+      bus.nowMs++;
+    }
+    OperationResult result;
+    TEST_ASSERT_TRUE(dev.takeResult(token, result).ok());
+    TEST_ASSERT_TRUE(result.status.ok());
+    TEST_ASSERT_EQUAL_HEX16(mode == 0U ? 0x4981U : 0x4881U, bus.lastWriteValue);
+    TEST_ASSERT_EQUAL_HEX16(0xFFF9U, bus.reg[cmd::REG_LO_THRESH]);
+    TEST_ASSERT_EQUAL_HEX16(0x0009U, bus.reg[cmd::REG_HI_THRESH]);
+    assertTrust(dev, ConfigurationState::VERIFIED);
+  }
+}
+
+// Only a transfer that surely did not happen leaves the state as it was (D07).
+void test_general_call_reset_failure_classes() {
+  struct Case { Err code; Err reported; bool unknown; };
+  const Case cases[] = {{Err::I2C_NACK_ADDR, Err::I2C_NACK_ADDR, false},
+                        {Err::INVALID_CONFIG, Err::INVALID_CONFIG, false},
+                        {Err::INVALID_PARAM, Err::INVALID_PARAM, false},
+                        {Err::I2C_NACK_DATA, Err::I2C_NACK_DATA, true},
+                        {Err::I2C_TIMEOUT, Err::I2C_TIMEOUT, true},
+                        {Err::I2C_ERROR, Err::I2C_ERROR, true},
+                        {Err::IN_PROGRESS, Err::INDETERMINATE, true}};
+  unsigned char before[sizeof(ADS1115::ADS1115)];
+  for (const Case& c : cases) {
+    FakeBus bus;
+    ADS1115::ADS1115 dev;
+    TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+    bus.writeStatus = Status{c.code, -81, "general call"};
+    const uint32_t failures = dev.totalFailures();
+    std::memcpy(before, static_cast<const void*>(&dev), sizeof(before));
+    const Status st = dev.generalCallReset();
+    TEST_ASSERT_TRUE(st.is(c.reported));
+    TEST_ASSERT_EQUAL_INT32(-81, st.detail);
+    TEST_ASSERT_EQUAL_UINT32(failures, dev.totalFailures());
+    if (c.unknown) {
+      assertTrust(dev, ConfigurationState::UNKNOWN);
+      assertDirtyDiagnostic(dev, c.reported, -81);
+    } else {
+      TEST_ASSERT_EQUAL_MEMORY(before, static_cast<const void*>(&dev), sizeof(before));
+    }
+  }
+}
+
+// One reset hits both chips. The driver that did not send it must be told.
+void test_general_call_reset_concerns_every_driver_on_the_bus() {
+  SharedFakeBus bus;
+  ADS1115::ADS1115 dev[2];
+  OperationToken token;
+  OperationResult result;
+  for (uint8_t i = 0; i < 2U; ++i) {
+    DriverConfig cfg;
+    cfg.i2cWrite = sharedWrite;
+    cfg.i2cWriteRead = sharedWriteRead;
+    cfg.i2cUser = &bus;
+    DeviceProfile profile = makeDeviceProfile();
+    profile.i2cAddress = static_cast<uint8_t>(0x48U + i);
+    profile.defaultGain = Gain::FSR_1_024V;
+    TEST_ASSERT_TRUE(dev[i].bind(cfg, profile).ok());
+    TEST_ASSERT_TRUE(dev[i].startInitialize(0U, 500U, token).inProgress());
+    while (!dev[i].poll(1U, 3U).done) {
+    }
+    TEST_ASSERT_TRUE(dev[i].takeResult(token, result).ok());
+  }
+  TEST_ASSERT_TRUE(dev[0].generalCallReset().ok());
+  TEST_ASSERT_EQUAL_HEX16(0x8583U, bus.chip[0].reg[cmd::REG_CONFIG]);
+  TEST_ASSERT_EQUAL_HEX16(0x8583U, bus.chip[1].reg[cmd::REG_CONFIG]);
+  assertTrust(dev[0], ConfigurationState::UNKNOWN);
+  assertTrust(dev[1], ConfigurationState::VERIFIED);
+  TEST_ASSERT_TRUE(dev[1].invalidateDeviceState().ok());
+  for (uint8_t i = 0; i < 2U; ++i) {
+    TEST_ASSERT_TRUE(dev[i].startRecover(1000U, 2000U, token).inProgress());
+    uint32_t nowMs = 1000U;
+    while (!dev[i].poll(nowMs, 3U).done) {
+      nowMs++;
+    }
+    TEST_ASSERT_TRUE(dev[i].takeResult(token, result).ok());
+    TEST_ASSERT_TRUE(result.status.ok());
+    TEST_ASSERT_EQUAL_HEX16(0xC783U, bus.chip[i].reg[cmd::REG_CONFIG]);
+  }
+}
+
+void test_alert_response_decodes_the_answer() {
+  struct Case { uint8_t answer; uint8_t address; bool above; };
+  const Case cases[] = {{0x90U, 0x48U, false}, {0x91U, 0x48U, true}, {0x92U, 0x49U, false},
+                        {0x95U, 0x4AU, true},  {0x96U, 0x4BU, false}, {0x97U, 0x4BU, true},
+                        {0x5AU, 0x2DU, false}};
+  unsigned char before[sizeof(ADS1115::ADS1115)];
+  for (uint8_t owner = 0; owner < 2U; ++owner) {
+    FakeBus bus;
+    ADS1115::ADS1115 dev;
+    AlertResponse out;
+    out.address = 0x7FU;
+    out.aboveHighThreshold = true;
+    TEST_ASSERT_TRUE(dev.readAlertResponse(out).is(Err::NOT_INITIALIZED));
+    if (owner == 0U) {
+      Config cfg = makeConfig(bus);
+      cfg.compQueue = ComparatorQueue::ASSERT_1;
+      cfg.compLatch = ComparatorLatch::LATCHING;
+      TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+      TEST_ASSERT_TRUE(dev.readAlertResponse(out).is(Err::UNSUPPORTED_OPERATION));
+      cfg.i2cRead = fakeRead;
+      TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+    } else {
+      DriverConfig cfg = makeDriverConfig(bus);
+      cfg.i2cRead = fakeRead;
+      TEST_ASSERT_TRUE(dev.bind(cfg, makeDeviceProfile()).ok());
+    }
+    resetIoCounters(bus);
+    std::memcpy(before, static_cast<const void*>(&dev), sizeof(before));
+    bus.readStatus = Status{Err::I2C_NACK_ADDR, -91, "no alert"};
+    const Status none = dev.readAlertResponse(out);
+    TEST_ASSERT_TRUE(none.is(Err::I2C_NACK_ADDR));
+    TEST_ASSERT_EQUAL_INT32(-91, none.detail);
+    bus.readStatus = Status{Err::IN_PROGRESS, -92, "not synchronous"};
+    TEST_ASSERT_TRUE(dev.readAlertResponse(out).is(Err::INDETERMINATE));
+    TEST_ASSERT_EQUAL_UINT8(0x7FU, out.address);
+    TEST_ASSERT_TRUE(out.aboveHighThreshold);
+    bus.readStatus = Status::Ok();
+    for (const Case& c : cases) {
+      bus.alertAnswer = c.answer;
+      TEST_ASSERT_TRUE(dev.readAlertResponse(out).ok());
+      TEST_ASSERT_EQUAL_UINT8(c.address, out.address);
+      TEST_ASSERT_EQUAL(c.above, out.aboveHighThreshold);
+    }
+    TEST_ASSERT_EQUAL_UINT32(9U, bus.alertReads);
+    TEST_ASSERT_EQUAL_UINT32(10U, bus.lastAlertTimeoutMs);
+    TEST_ASSERT_EQUAL_MEMORY(before, static_cast<const void*>(&dev), sizeof(before));
+    assertNoIoSince(bus, 0U, 0U);
+
+    OperationToken token;
+    TEST_ASSERT_TRUE(dev.startInitialize(bus.nowMs, bus.nowMs + 100U, token).inProgress());
+    TEST_ASSERT_TRUE(dev.readAlertResponse(out).is(Err::BUSY));
+    TEST_ASSERT_EQUAL_UINT32(9U, bus.alertReads);
+  }
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_example_bus_clear_releases_lines_and_bounds_stuck_clock);
@@ -9888,5 +10106,9 @@ int main() {
   RUN_TEST(test_two_live_drivers_keep_their_own_waits_and_reasons);
   RUN_TEST(test_drift_seen_by_the_readiness_poll_needs_an_idle_preflight);
   RUN_TEST(test_vectors_changed_setting_drops_the_waiting_value);
+  RUN_TEST(test_general_call_reset_needs_a_verified_replay);
+  RUN_TEST(test_general_call_reset_failure_classes);
+  RUN_TEST(test_general_call_reset_concerns_every_driver_on_the_bus);
+  RUN_TEST(test_alert_response_decodes_the_answer);
   return UNITY_END();
 }

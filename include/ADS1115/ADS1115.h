@@ -124,6 +124,15 @@ struct AppliedProfileSnapshot {
   uint32_t generation = 0; ///< Increments after each successful verified commit
 };
 
+/// @brief Answer to one SMBus alert response read.
+struct AlertResponse {
+  uint8_t address = 0; ///< 7-bit address of the device that answered, 0x48-0x4B for an ADS111x
+
+  /// Lowest bit of the answer. An ADS111x in window mode sends true above the high
+  /// threshold and false below the low one.
+  bool aboveHighThreshold = false;
+};
+
 /// @brief Exactly-once terminal result of a tokened owner operation.
 struct OperationResult {
   OperationToken token{}; ///< Token assigned when the operation was accepted
@@ -268,6 +277,7 @@ struct SettingsSnapshot {
 /// | setComparatorMode(), setComparatorPolarity(), setComparatorLatch(), setComparatorQueue(), disableComparator() | CONFIG | The setter with the old value |
 /// | enableConversionReadyPin() | Both threshold registers and CONFIG | setThresholds() and the comparator setters |
 /// | writeRegister16(), writeRegister() | The given register, without checks | recover() |
+/// | generalCallReset() | Reset of every device on the bus that supports the general call | recover() for this chip, each other driver for its own |
 class ADS1115 {
 public:
   ADS1115() = default;
@@ -531,6 +541,33 @@ public:
   /// apply succeeds. The desired profile, counters and an unread result stay.
   /// @return OK; NOT_INITIALIZED when unbound; BUSY during an active operation.
   Status invalidateDeviceState();
+
+  /// Reset EVERY device on the bus that supports the I2C general call, not only
+  /// this chip (address 0x00, command 0x06; TI SBAS444E sections 7.4.1, 7.5.1.2).
+  /// Only the owner of the whole bus may decide this. Each reset ADS111x stops
+  /// converting and holds its power-up settings. Afterwards this driver behaves
+  /// as after invalidateDeviceState(); call that on every other ADS1115 object
+  /// of the bus and recover the other devices too.
+  /// Any device can acknowledge, so OK does not prove that this chip was reset
+  /// and the transfer does not count in the health data. One transfer.
+  /// @return OK when the bus acknowledged; NOT_INITIALIZED when unbound; BUSY
+  ///         during an active operation; otherwise the callback status. After
+  ///         I2C_NACK_ADDR, INVALID_CONFIG or INVALID_PARAM nothing was reset and
+  ///         the state stays; every other failure may have reset the devices.
+  Status generalCallReset();
+
+  /// Ask the bus which device holds its latched alert line, with an SMBus alert
+  /// response (TI SBAS444E section 7.3.9). It needs the i2cRead callback and
+  /// ComparatorLatch::LATCHING. The asserting device with the lowest address
+  /// answers and releases its line, so the answer can come from another device
+  /// than this one. Repeat it until the line is released. Settings, conversions
+  /// and trust stay, and the transfer does not count in the health data.
+  /// @param[out] out The answer; unchanged on failure.
+  /// @return OK; NOT_INITIALIZED when unbound; BUSY during an active operation;
+  ///         UNSUPPORTED_OPERATION without the callback; otherwise the callback
+  ///         status. No device answers when no alert is latched, an adapter that
+  ///         can prove it reports I2C_NACK_ADDR.
+  Status readAlertResponse(AlertResponse& out);
 
   /// Populate a snapshot of cached configuration and runtime state without I2C.
   /// @param[out] out Snapshot to fill
@@ -1023,7 +1060,8 @@ private:
   // === Transport Wrappers ===
   Status _i2cWriteReadRaw(const uint8_t* txBuf, size_t txLen,
                           uint8_t* rxBuf, size_t rxLen);
-  Status _i2cWriteRaw(const uint8_t* buf, size_t len);
+  Status _i2cWriteRaw(const uint8_t* buf, size_t len, bool generalCall = false);
+  Status _i2cReadRaw(uint8_t address, uint8_t* rxBuf, size_t rxLen);
   Status _i2cWriteReadTracked(const uint8_t* txBuf, size_t txLen,
                               uint8_t* rxBuf, size_t rxLen);
   Status _i2cWriteTracked(const uint8_t* buf, size_t len);

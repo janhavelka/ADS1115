@@ -17,6 +17,14 @@ static constexpr uint8_t REG_LO_THRESH  = 0x02;  ///< Low threshold (16-bit, R/W
 static constexpr uint8_t REG_HI_THRESH  = 0x03;  ///< High threshold (16-bit, R/W)
 
 // ============================================================================
+// Bus-Wide Addresses And Commands
+// ============================================================================
+
+static constexpr uint8_t GENERAL_CALL_ADDRESS   = 0x00;  ///< Every device that supports it listens
+static constexpr uint8_t GENERAL_CALL_RESET     = 0x06;  ///< Second byte: reset as at power-up
+static constexpr uint8_t ALERT_RESPONSE_ADDRESS = 0x0C;  ///< SMBus alert response, read only
+
+// ============================================================================
 // Default Register Values
 // ============================================================================
 

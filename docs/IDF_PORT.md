@@ -25,6 +25,9 @@ The application must provide:
 1. One owner for the I2C master bus/device handle.
 2. External serialization across all ADS1115 calls and shared-bus clients.
 3. `i2cWrite` and `i2cWriteRead` callbacks that honor the supplied timeout.
+   Optional: `i2cRead` for `readAlertResponse()`, and write access to address
+   `0x00` for `generalCallReset()`. An adapter for one fixed device refuses
+   that address with `INVALID_CONFIG` before any traffic.
 4. A shared monotonic millisecond timebase for owner starts and `poll()`.
 5. Owner policy for admission, retries, backoff, bus recovery, reset, and device
    health. Driver `OFFLINE` is passive diagnostics only.

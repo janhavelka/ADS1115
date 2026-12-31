@@ -393,6 +393,7 @@ Status ADS1115::bind(const DriverConfig& driverConfig, const DeviceProfile& prof
   _config.i2cUser = driverConfig.i2cUser;
   _config.i2cTimeoutMs = driverConfig.transferTimeoutMs;
   _config.clockStepMs = driverConfig.clockStepMs;
+  _config.i2cRead = driverConfig.i2cRead;
   _config.strictInitVerify = true;
   _loadProfileIntoConfig(profile);
   _bound = true;
@@ -1216,6 +1217,7 @@ Status ADS1115::begin(const Config& config) {
   driverConfig.i2cUser = requestedConfig.i2cUser;
   driverConfig.transferTimeoutMs = requestedConfig.i2cTimeoutMs;
   driverConfig.clockStepMs = requestedConfig.clockStepMs;
+  driverConfig.i2cRead = requestedConfig.i2cRead;
   st = bind(driverConfig, profile);
   if (!st.ok()) {
     return st;
@@ -1445,6 +1447,42 @@ Status ADS1115::invalidateDeviceState() {
   // makes the next recovery stop the chip and wait first.
   _requireConversionReconciliation();
   return Status::Ok();
+}
+
+Status ADS1115::generalCallReset() {
+  if (!_bound) {
+    return Status::Error(Err::NOT_INITIALIZED, "Driver not bound");
+  }
+  if (_jobActive) {
+    return _jobBusyStatus();
+  }
+  const uint8_t command = cmd::GENERAL_CALL_RESET;
+  const Status st = _i2cWriteRaw(&command, 1, true);
+  if (!st.ok() && !isUncertainWriteFailure(st.code)) {
+    return st;
+  }
+  // An acknowledge can come from any device, so not even success proves the
+  // state of this chip.
+  _replaceHardwareConfigDirty(
+      st.ok() ? Status::Error(Err::CONFIG_UNKNOWN, "General call reset sent") : st);
+  _requireConversionReconciliation();
+  return st;
+}
+
+Status ADS1115::readAlertResponse(AlertResponse& out) {
+  if (!_bound) {
+    return Status::Error(Err::NOT_INITIALIZED, "Driver not bound");
+  }
+  if (_jobActive) {
+    return _jobBusyStatus();
+  }
+  uint8_t answer = 0;
+  const Status st = _i2cReadRaw(cmd::ALERT_RESPONSE_ADDRESS, &answer, 1);
+  if (st.ok()) {
+    out.address = static_cast<uint8_t>(answer >> 1);
+    out.aboveHighThreshold = (answer & 1U) != 0U;
+  }
+  return st;
 }
 
 Status ADS1115::getSettings(SettingsSnapshot& out) const {
@@ -2533,7 +2571,7 @@ Status ADS1115::_i2cWriteReadRaw(const uint8_t* txBuf, size_t txLen,
                               _config.i2cUser));
 }
 
-Status ADS1115::_i2cWriteRaw(const uint8_t* buf, size_t len) {
+Status ADS1115::_i2cWriteRaw(const uint8_t* buf, size_t len, bool generalCall) {
   if (_config.i2cWrite == nullptr) {
     return Status::Error(Err::INVALID_CONFIG, "I2C write callback missing");
   }
@@ -2543,8 +2581,17 @@ Status ADS1115::_i2cWriteRaw(const uint8_t* buf, size_t len) {
   const uint32_t timeoutMs = (_jobActive && _activeTransferTimeoutMs != 0)
                                  ? _activeTransferTimeoutMs
                                  : _config.i2cTimeoutMs;
-  return terminalTransportStatus(_config.i2cWrite(_config.i2cAddress, buf, len,
+  const uint8_t address = generalCall ? cmd::GENERAL_CALL_ADDRESS : _config.i2cAddress;
+  return terminalTransportStatus(_config.i2cWrite(address, buf, len,
                           timeoutMs, _config.i2cUser));
+}
+
+Status ADS1115::_i2cReadRaw(uint8_t address, uint8_t* rxBuf, size_t rxLen) {
+  if (_config.i2cRead == nullptr) {
+    return Status::Error(Err::UNSUPPORTED_OPERATION, "I2C read callback missing");
+  }
+  return terminalTransportStatus(_config.i2cRead(address, rxBuf, rxLen,
+                          _config.i2cTimeoutMs, _config.i2cUser));
 }
 
 Status ADS1115::_i2cWriteReadTracked(const uint8_t* txBuf, size_t txLen,
