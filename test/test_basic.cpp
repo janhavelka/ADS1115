@@ -843,7 +843,8 @@ void test_failed_begin_probe_keeps_valid_candidate_binding_for_retry() {
                           static_cast<uint8_t>(snap.configurationState));
 }
 
-void test_begin_normalizes_offline_threshold_on_stored_copy() {
+// Group "health" id 03 (D12): limit 0 switches the label off.
+void test_vectors_health_limit_zero_never_shows_offline() {
   FakeBus bus;
   ADS1115::ADS1115 dev;
   Config cfg = makeConfig(bus);
@@ -852,7 +853,23 @@ void test_begin_normalizes_offline_threshold_on_stored_copy() {
   Status st = dev.begin(cfg);
   TEST_ASSERT_TRUE(st.ok());
   TEST_ASSERT_EQUAL_UINT8(0u, cfg.offlineThreshold);
-  TEST_ASSERT_EQUAL_UINT8(1u, dev.getConfig().offlineThreshold);
+  TEST_ASSERT_EQUAL_UINT8(0u, dev.getConfig().offlineThreshold);
+  SettingsSnapshot snapshot;
+  TEST_ASSERT_TRUE(dev.getSettings(snapshot).ok());
+  TEST_ASSERT_EQUAL_UINT8(0u, snapshot.offlineThreshold);
+
+  bus.readStatus = Status::Error(Err::I2C_ERROR, "transfer", -9);
+  uint16_t word = 0;
+  for (uint16_t failures = 1; failures <= 300U; ++failures) {
+    TEST_ASSERT_TRUE(dev.readConfig(word).is(Err::I2C_ERROR));
+    TEST_ASSERT_EQUAL_UINT8(failures > 255U ? 255U : failures, dev.consecutiveFailures());
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(DriverState::DEGRADED),
+                            static_cast<uint8_t>(dev.state()));
+  }
+  bus.readStatus = Status::Ok();
+  TEST_ASSERT_TRUE(dev.readConfig(word).ok());
+  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(DriverState::READY),
+                          static_cast<uint8_t>(dev.state()));
 }
 
 void test_begin_success_sets_ready_and_counters() {
@@ -1883,6 +1900,8 @@ void test_read_raw_reconstructs_signed_conversion_register() {
   TEST_ASSERT_TRUE(dev.begin(cfg).ok());
 
   int16_t raw = 0;
+  TEST_ASSERT_TRUE(dev.readRaw(raw).is(Err::CONVERSION_NOT_READY));
+  bus.nowMs += 2U * dev.getConversionTimeMs();
   Status st = dev.readRaw(raw);
   TEST_ASSERT_TRUE(st.ok());
   TEST_ASSERT_EQUAL_INT16(-2, raw);
@@ -2106,7 +2125,9 @@ void test_continuous_early_reads_keep_settling_and_latest_read_boundaries() {
     const uint32_t change = bus.nowMs;
     bus.nowMs += 6U;
     int16_t raw = 0;
-    TEST_ASSERT_TRUE(dev.readRaw(raw).ok());
+    TEST_ASSERT_TRUE(dev.readRaw(raw).is(Err::CONVERSION_NOT_READY));
+    assertNoIoSince(bus, 1U, 0U);
+    TEST_ASSERT_TRUE(dev.readLatestRaw(raw).ok());
     TEST_ASSERT_EQUAL_INT16(0x1234, raw);
     assertNoIoSince(bus, 1U, 1U);
     assertContinuousReadyAt(dev, bus, change + 12U, false);
@@ -2407,7 +2428,7 @@ void test_tick_marks_continuous_ready_without_config_poll_after_interval() {
   TEST_ASSERT_EQUAL_UINT32(0u, bus.readCalls);
 }
 
-void test_continuous_read_raw_returns_latest_without_fresh_wait() {
+void test_continuous_read_latest_raw_returns_without_fresh_wait() {
   FakeBus bus;
   bus.reg[cmd::REG_CONVERSION] = 0x1234;
   ADS1115::ADS1115 dev;
@@ -2421,7 +2442,10 @@ void test_continuous_read_raw_returns_latest_without_fresh_wait() {
   TEST_ASSERT_FALSE(ready);
 
   int16_t raw = 0;
-  Status st = dev.readRaw(raw);
+  resetIoCounters(bus);
+  TEST_ASSERT_TRUE(dev.readRaw(raw).is(Err::CONVERSION_NOT_READY));
+  assertNoIoSince(bus, 0U, 0U);
+  Status st = dev.readLatestRaw(raw);
 
   TEST_ASSERT_TRUE(st.ok());
   TEST_ASSERT_EQUAL_INT16(0x1234, raw);
@@ -9475,7 +9499,7 @@ void test_vectors_wire_short_read() {
 }
 
 // Group "sample" id 01 (D08): each conversion comes once. In continuous mode
-// readRaw() is documented as the latest value, there the ready flag tells it.
+// readRaw() may repeat the latest value, there the ready flag tells it.
 void test_vectors_each_conversion_is_read_once() {
   for (uint8_t mode = 0; mode < 2U; ++mode) {
     FakeBus bus;
@@ -9610,13 +9634,16 @@ void test_vectors_changed_setting_drops_the_waiting_value() {
       TEST_ASSERT_TRUE(dev.setGain(Gain::FSR_0_512V).ok());
       TEST_ASSERT_TRUE(dev.readConversionReady(ready).ok());
       TEST_ASSERT_FALSE(ready);
+      raw = 77;
+      TEST_ASSERT_TRUE(dev.readRaw(raw).is(Err::CONVERSION_NOT_READY));
       if (mode == 0U) {
-        TEST_ASSERT_TRUE(dev.readRaw(raw).is(Err::CONVERSION_NOT_READY));
         continue;
       }
       bus.nowMs += 19U;  // the old conversion has ended, the new one not surely
       TEST_ASSERT_TRUE(dev.readConversionReady(ready).ok());
       TEST_ASSERT_FALSE(ready);
+      TEST_ASSERT_TRUE(dev.readRaw(raw).is(Err::CONVERSION_NOT_READY));
+      TEST_ASSERT_EQUAL_INT16(77, raw);
       bus.nowMs += 1U;
       TEST_ASSERT_TRUE(dev.readConversionReady(ready).ok());
       TEST_ASSERT_TRUE(ready);
@@ -9818,6 +9845,180 @@ void test_alert_response_decodes_the_answer() {
   }
 }
 
+static void beginContinuous(ADS1115::ADS1115& dev, FakeBus& bus, NowMsFn clock = fakeNowMs) {
+  Config cfg = makeConfig(bus);
+  cfg.mode = Mode::CONTINUOUS;
+  cfg.nowMs = clock;
+  cfg.cooperativeYield = fakeYieldAdvanceMs;
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+}
+
+// Refused without a transfer until waitMs has passed, then given at any time.
+static void assertRawOnlyAfter(ADS1115::ADS1115& dev, FakeBus& bus, uint32_t waitMs) {
+  bus.reg[cmd::REG_CONVERSION] = 0x0A0AU;
+  resetIoCounters(bus);
+  int16_t raw = 77;
+  TEST_ASSERT_TRUE(dev.readRaw(raw).is(Err::CONVERSION_NOT_READY));
+  bus.nowMs += waitMs - 1U;
+  TEST_ASSERT_TRUE(dev.readRaw(raw).is(Err::CONVERSION_NOT_READY));
+  TEST_ASSERT_EQUAL_INT16(77, raw);
+  assertNoIoSince(bus, 0U, 0U);
+  bus.nowMs += 1U;
+  for (uint8_t again = 0; again < 3U; ++again) {
+    raw = 77;
+    TEST_ASSERT_TRUE(dev.readRaw(raw).ok());
+    TEST_ASSERT_EQUAL_INT16(0x0A0A, raw);
+    assertNoIoSince(bus, 0U, 1U + again);
+  }
+}
+
+// D08: no value from before the last start or setting change. 128 SPS needs
+// 10 ms, one for the conversion that may still run and one for the new one.
+void test_continuous_read_raw_waits_for_the_present_settings() {
+  FakeBus bus;
+  ADS1115::ADS1115 dev;
+  beginContinuous(dev, bus);
+  assertRawOnlyAfter(dev, bus, 20U);
+  TEST_ASSERT_TRUE(dev.recover().ok());
+  assertRawOnlyAfter(dev, bus, 20U);
+  TEST_ASSERT_TRUE(dev.setGain(Gain::FSR_1_024V).ok());
+  assertRawOnlyAfter(dev, bus, 20U);
+  TEST_ASSERT_TRUE(dev.setMux(Mux::AIN1_AIN3).ok());
+  assertRawOnlyAfter(dev, bus, 20U);
+  TEST_ASSERT_TRUE(dev.setDataRate(DataRate::SPS_860).ok());
+  assertRawOnlyAfter(dev, bus, 13U);
+  TEST_ASSERT_TRUE(dev.writeConfig(0x0483U).ok());
+  assertRawOnlyAfter(dev, bus, 20U);
+  TEST_ASSERT_TRUE(dev.setComparatorPolarity(ComparatorPolarity::ACTIVE_HIGH).ok());
+  assertRawOnlyAfter(dev, bus, 20U);
+  TEST_ASSERT_TRUE(dev.enableConversionReadyPin().ok());
+  assertRawOnlyAfter(dev, bus, 20U);
+
+  DeviceProfile profile = makeDeviceProfile();
+  profile.mode = Mode::CONTINUOUS;
+  profile.dataRate = DataRate::SPS_860;
+  OperationToken token;
+  TEST_ASSERT_TRUE(
+      dev.startApplyProfile(profile, bus.nowMs, bus.nowMs + 1000U, token).inProgress());
+  int16_t raw = 77;
+  assertBusyStatus(dev.readRaw(raw));
+  while (!dev.poll(bus.nowMs, 1U).done) {
+    bus.nowMs++;
+  }
+  OperationResult result;
+  TEST_ASSERT_TRUE(dev.takeResult(token, result).ok());
+  TEST_ASSERT_TRUE(result.status.ok());
+  assertRawOnlyAfter(dev, bus, 6U);
+
+  ADS1115::ADS1115 other;
+  FakeBus otherBus;
+  TEST_ASSERT_TRUE(other.begin(makeConfig(otherBus)).ok());
+  TEST_ASSERT_TRUE(other.setMode(Mode::CONTINUOUS).ok());
+  assertRawOnlyAfter(other, otherBus, 20U);
+}
+
+// Reading the register early must not push the end of the settling away.
+void test_continuous_read_raw_is_not_starved_by_latest_reads() {
+  FakeBus bus;
+  ADS1115::ADS1115 dev;
+  beginContinuous(dev, bus);
+  assertRawOnlyAfter(dev, bus, 20U);
+  TEST_ASSERT_TRUE(dev.setGain(Gain::FSR_1_024V).ok());
+  int16_t raw = 0;
+  for (uint8_t ms = 0; ms < 20U; ++ms) {
+    TEST_ASSERT_TRUE(dev.readLatestRaw(raw).ok());
+    TEST_ASSERT_TRUE(dev.readRaw(raw).is(Err::CONVERSION_NOT_READY));
+    bus.nowMs++;
+  }
+  bool ready = true;
+  TEST_ASSERT_TRUE(dev.readConversionReady(ready).ok());
+  TEST_ASSERT_FALSE(ready);
+  TEST_ASSERT_TRUE(dev.readRaw(raw).ok());
+
+  // A failed read asks for a new ready flag, but the settings stay settled.
+  bus.nowMs += 10U;
+  TEST_ASSERT_TRUE(dev.readConversionReady(ready).ok());
+  TEST_ASSERT_TRUE(ready);
+  bus.failReadOnCall = bus.readCalls + 1U;
+  TEST_ASSERT_TRUE(dev.readRaw(raw).is(Err::I2C_ERROR));
+  TEST_ASSERT_TRUE(dev.readRaw(raw).ok());
+
+  // Settled stays settled, also when the clock has gone round since then.
+  bus.nowMs += 10U;
+  const uint32_t startMs = bus.nowMs;
+  TEST_ASSERT_TRUE(dev.setGain(Gain::FSR_2_048V).ok());
+  bus.nowMs += 20U;
+  TEST_ASSERT_TRUE(dev.readConversionReady(ready).ok());
+  TEST_ASSERT_TRUE(ready);
+  bus.nowMs = startMs + 3U;
+  TEST_ASSERT_TRUE(dev.readRaw(raw).ok());
+  TEST_ASSERT_TRUE(dev.readRaw(raw).ok());
+
+  // Time before the first call is not known to belong to the present settings.
+  TEST_ASSERT_TRUE(dev.recover().ok());
+  bus.nowMs += 1000U;
+  TEST_ASSERT_TRUE(dev.readLatestRaw(raw).ok());
+  assertRawOnlyAfter(dev, bus, 20U);
+}
+
+void test_continuous_read_raw_refuses_an_uncertain_state() {
+  for (uint8_t reason = 0; reason < 5U; ++reason) {
+    FakeBus bus;
+    ADS1115::ADS1115 dev;
+    beginContinuous(dev, bus);
+    assertRawOnlyAfter(dev, bus, 20U);
+    if (reason == 0U) {
+      TEST_ASSERT_TRUE(dev.invalidateDeviceState().ok());
+    } else if (reason == 1U) {
+      TEST_ASSERT_TRUE(dev.generalCallReset().ok());
+    } else if (reason == 2U) {
+      TEST_ASSERT_TRUE(dev.writeRegister16(cmd::REG_CONFIG, 0x0283U).ok());
+    } else if (reason == 3U) {
+      bus.failWriteOnCall = bus.writeCalls + 1U;
+      bus.failWriteStatus = Status::Error(Err::I2C_TIMEOUT, "gain", -21);
+      TEST_ASSERT_TRUE(dev.setGain(Gain::FSR_1_024V).is(Err::I2C_TIMEOUT));
+    } else {
+      // Stopped and idle, but the final readback of the recovery failed.
+      bus.failWriteOnCall = bus.writeCalls + 2U;
+      bus.failWriteStatus = Status::Error(Err::I2C_NACK_ADDR, "low", -22);
+      TEST_ASSERT_TRUE(dev.recover().is(Err::I2C_NACK_ADDR));
+    }
+    resetIoCounters(bus);
+    bus.nowMs += 1000U;
+    int16_t raw = 77;
+    TEST_ASSERT_TRUE(dev.readRaw(raw).is(Err::CONFIG_UNKNOWN));
+    TEST_ASSERT_EQUAL_INT16(77, raw);
+    assertNoIoSince(bus, 0U, 0U);
+    TEST_ASSERT_TRUE(dev.readLatestRaw(raw).ok());
+    TEST_ASSERT_TRUE(dev.readRaw(raw).is(Err::CONFIG_UNKNOWN));
+    TEST_ASSERT_TRUE(dev.recover().ok());
+    assertRawOnlyAfter(dev, bus, 20U);
+  }
+}
+
+// Without a clock hook only service() brings the time.
+void test_continuous_read_raw_without_a_clock_hook() {
+  FakeBus bus;
+  ADS1115::ADS1115 dev;
+  beginContinuous(dev, bus, nullptr);
+  int16_t raw = 0;
+  for (uint16_t i = 0; i < 1000U; ++i) {
+    TEST_ASSERT_TRUE(dev.readRaw(raw).is(Err::CONVERSION_NOT_READY));
+  }
+  TEST_ASSERT_TRUE(dev.readLatestRaw(raw).ok());
+  TEST_ASSERT_TRUE(dev.readRaw(raw).is(Err::CONVERSION_NOT_READY));
+
+  TEST_ASSERT_TRUE(dev.service(100U).ok());
+  TEST_ASSERT_TRUE(dev.service(115U).ok());
+  TEST_ASSERT_TRUE(dev.readLatestRaw(raw).ok());  // 5 ms of the settling are left
+  TEST_ASSERT_TRUE(dev.service(116U).ok());
+  TEST_ASSERT_TRUE(dev.service(120U).ok());
+  TEST_ASSERT_TRUE(dev.readRaw(raw).is(Err::CONVERSION_NOT_READY));
+  TEST_ASSERT_TRUE(dev.service(121U).ok());
+  TEST_ASSERT_TRUE(dev.readRaw(raw).ok());
+  TEST_ASSERT_TRUE(dev.readRaw(raw).ok());
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_example_bus_clear_releases_lines_and_bounds_stuck_clock);
@@ -9846,7 +10047,7 @@ int main() {
   RUN_TEST(test_begin_rejects_invalid_alert_ready_gpio_config_without_bus_access);
   RUN_TEST(test_invalid_begin_preserves_existing_valid_binding);
   RUN_TEST(test_failed_begin_probe_keeps_valid_candidate_binding_for_retry);
-  RUN_TEST(test_begin_normalizes_offline_threshold_on_stored_copy);
+  RUN_TEST(test_vectors_health_limit_zero_never_shows_offline);
   RUN_TEST(test_begin_success_sets_ready_and_counters);
   RUN_TEST(test_begin_strict_readback_success_masks_config_os_bit);
   RUN_TEST(test_begin_strict_readback_mismatch_fails_without_initializing_and_preserves_dirty);
@@ -9910,7 +10111,7 @@ int main() {
   RUN_TEST(test_continuous_restart_after_cancelled_stop_discards_old_settling_time);
   RUN_TEST(test_continuous_readiness_waits_for_data_rate_interval);
   RUN_TEST(test_tick_marks_continuous_ready_without_config_poll_after_interval);
-  RUN_TEST(test_continuous_read_raw_returns_latest_without_fresh_wait);
+  RUN_TEST(test_continuous_read_latest_raw_returns_without_fresh_wait);
   RUN_TEST(test_read_blocking_continuous_is_rejected_without_bus_access);
   RUN_TEST(test_continuous_blocking_rejection_precedes_diagnostic_transport_error);
   RUN_TEST(test_single_shot_elapsed_os_busy_remains_not_ready);
@@ -10110,5 +10311,9 @@ int main() {
   RUN_TEST(test_general_call_reset_failure_classes);
   RUN_TEST(test_general_call_reset_concerns_every_driver_on_the_bus);
   RUN_TEST(test_alert_response_decodes_the_answer);
+  RUN_TEST(test_continuous_read_raw_waits_for_the_present_settings);
+  RUN_TEST(test_continuous_read_raw_is_not_starved_by_latest_reads);
+  RUN_TEST(test_continuous_read_raw_refuses_an_uncertain_state);
+  RUN_TEST(test_continuous_read_raw_without_a_clock_hook);
   return UNITY_END();
 }

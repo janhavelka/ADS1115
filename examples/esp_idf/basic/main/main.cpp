@@ -1297,7 +1297,10 @@ void processCommand(char* cmd) {
     }
   } else if (std::strcmp(cmd, "raw") == 0) {
     int16_t raw = 0;
-    ADS1115::Status st = device.readRaw(raw);
+    // In continuous mode this command shows the register as it is.
+    ADS1115::Status st = device.getConfig().mode == ADS1115::Mode::CONTINUOUS
+                  ? device.readLatestRaw(raw)
+                  : device.readRaw(raw);
     if (st.ok()) {
       std::printf("  Raw: %d\n", raw);
       if (verboseMode) {

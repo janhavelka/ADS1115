@@ -329,7 +329,7 @@ struct Config {
   void* gpioUser = nullptr; ///< Opaque GPIO callback context
 
   // === Health Tracking ===
-  uint8_t offlineThreshold = 5;    ///< Passive diagnostic threshold; never gates owner I/O
+  uint8_t offlineThreshold = 5;    ///< Failures in a row for the passive OFFLINE label, 0 = never; no gate
 
   // === Clock ===
   uint32_t clockStepMs = 1; ///< Step of nowMs in 1..100 ms; see DriverConfig::clockStepMs

@@ -73,8 +73,17 @@ Dates follow the [published GitHub releases](https://github.com/janhavelka/ADS11
 
 ### Changed
 
+- `readRaw()` in continuous mode no longer returns a value from before the last
+  start or setting change. It answers `CONVERSION_NOT_READY` until a conversion
+  with the present settings is done and `CONFIG_UNKNOWN` while the conversion
+  state is uncertain. After that it returns the latest value at any time. Without
+  `nowMs` it needs `tick()` or `service()` calls. `readLatestRaw()` still reads at
+  once without a check; use it where the old behaviour is wanted.
+- `Config::offlineThreshold` 0 now switches the `OFFLINE` label off. Before, it
+  acted as 1.
 - The ESP-IDF component now requires ESP-IDF 5.5.5 or newer, before 5.0. The
-  native CI build moved from 5.3.5 to 5.5.5 for both targets.
+  native CI build moved from 5.3.5 to 5.5.5 for both targets. One more build
+  checks the ESP32-S3 with ESP-IDF 6.1.
 - PlatformIO now applies Git metadata and optional `SOURCE_DATE_EPOCH` time
   to project sources only, avoiding unnecessary framework rebuilds.
 - The driver reuses its bound transport settings and candidate thresholds.

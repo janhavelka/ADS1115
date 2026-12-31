@@ -430,7 +430,8 @@ results. Counters include initialization callbacks, saturate, and reset
 consecutive failures on success. Before initialization completes, those counters
 and timestamps are updated while `DriverState` remains `UNINIT`. Owner-safe
 bindings use a fixed passive offline threshold of five; compatibility `Config`
-can select another nonzero threshold.
+can select another one. `offlineThreshold = 0` switches the `OFFLINE` label off,
+failures then stay `DEGRADED`.
 
 Health is passive. `OFFLINE` never blocks a callback selected by the external
 owner and never starts retries or bus recovery. The application remains the only
@@ -472,11 +473,15 @@ Review the following behavior changes before upgrading.
 | Raw register writes | Advanced diagnostics; mark cache/hardware state dirty and preserve ambiguous write failures. Raw CONFIG writes require conversion reconciliation; raw writes do not replace the desired recovery profile. |
 | `conversionReady()` bool overload | Lossy compatibility only; `false` conflates not-ready and error. |
 | Blocking reads | Bounded compatibility convenience requiring `Config::nowMs`; single-shot verified profiles only. |
-| Continuous mode | Latest-register diagnostics only; owner-safe `startRead()` deliberately rejects it. |
+| Continuous mode | Direct diagnostics only; owner-safe `startRead()` deliberately rejects it. |
 | Legacy staged jobs | Compatibility wrappers over the owner operation engine. |
 
-In continuous mode, `readRaw()` and `readLatestRaw()` return the latest register
-value immediately. Check `readConversionReady()` first for a fresh sample.
+In continuous mode, `readRaw()` answers `CONVERSION_NOT_READY` after `begin()`,
+recovery, an apply or a CONFIG setter, until a conversion with the present
+settings is done, and `CONFIG_UNKNOWN` while the conversion state is uncertain.
+After that it returns the latest value at any time, also the same one again.
+Check `readConversionReady()` first for a fresh sample. `readLatestRaw()` returns
+the register at once without any check.
 After a typed CONFIG change during sampling, the ADC finishes any conversion in
 progress under its old settings (TI SBAS444E §7.4.2.2). The driver allows
 the longer of the previous and new guarded periods, or any longer remaining
@@ -486,6 +491,8 @@ An early read preserves that deadline and also requires one current period
 after the read. A restart from idle needs two periods at the new rate.
 Only verified replay restores profile trust after an interrupted shutdown.
 Without `Config::nowMs`, use advancing `service(nowMs)` or `tick(nowMs)` calls.
+Without these calls either, `readRaw()` never gets ready in continuous mode; use
+`readLatestRaw()` there.
 The first call after a write arms the wait. Later changes retain the progress
 already measured by those calls.
 
@@ -589,7 +596,8 @@ older pioarduino release cannot replace this project's framework or toolchain
 packages and legacy Win32 extraction does not exceed `MAX_PATH`. Callers may
 explicitly override `PLATFORMIO_CORE_DIR`; pioarduino `55.03.311` requires
 PlatformIO Core 6.1.19 or newer. The native ESP-IDF CI build is pinned to
-ESP-IDF `v5.5.5`, the lowest supported version. CI action revisions, runner
+ESP-IDF `v5.5.5`, the lowest supported version, for both targets, and to `v6.1`
+for one more ESP32-S3 build. CI action revisions, runner
 images, Doxygen, and the host compiler still vary over time; builds are not
 claimed bit-reproducible. Generated core-header metadata uses deterministic
 `"unknown"` fallbacks; PlatformIO supplies UTC date/time only when

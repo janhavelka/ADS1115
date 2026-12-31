@@ -16,7 +16,7 @@ namespace ADS1115 {
 enum class DriverState : uint8_t {
   UNINIT,    ///< No active binding or initialization has not completed
   READY,     ///< Operational, consecutiveFailures == 0
-  DEGRADED,  ///< 1 <= consecutiveFailures < offlineThreshold
+  DEGRADED,  ///< Failures in a row below offlineThreshold, or any number when it is 0
   OFFLINE    ///< Diagnostic threshold reached; does not suppress owner I/O
 };
 
@@ -198,7 +198,7 @@ struct SettingsSnapshot {
   bool terminalResultAvailable = false; ///< takeResult() can consume a result
   uint8_t i2cAddress = 0x48; ///< Currently bound seven-bit address
   uint32_t i2cTimeoutMs = 0; ///< Configured per-transfer timeout cap
-  uint8_t offlineThreshold = 0; ///< Passive consecutive-failure threshold
+  uint8_t offlineThreshold = 0; ///< Passive consecutive-failure threshold; 0 = never OFFLINE
   bool strictInitVerify = false; ///< Compatibility flag; production always verifies
   bool hasNowMsHook = false; ///< Compatibility monotonic hook is configured
   bool timebaseAvailable = false; ///< Compatibility monotonic hook is available
@@ -683,13 +683,23 @@ public:
   Status readConversionReady(bool& ready);
 
   /// Read the conversion register as a signed two's-complement sample.
-  /// In continuous mode this returns the latest register value immediately and
-  /// does not wait for a fresh data-rate interval. Use readConversionReady()
-  /// first when the caller requires a fresh continuous sample indication.
-  /// Transaction count: one conversion-register read, plus the CONFIG read that
-  /// readConversionReady() may perform first in single-shot mode.
-  /// @param[out] out Signed conversion code.
-  /// @return Status::Ok() on a successful register read.
+  /// Single-shot mode returns each conversion once. Continuous mode refuses with
+  /// CONVERSION_NOT_READY after begin, recovery, an apply or a CONFIG setter,
+  /// until a conversion that started with the present settings is done. After
+  /// that it returns the latest value at any time, also the same one again; use
+  /// readConversionReady() first when each value must be new.
+  /// After begin, recovery or an apply the wait counts from the first direct
+  /// read, readConversionReady() or service() call. Without Config::nowMs
+  /// only tick()/service() bring the time, so without these calls the continuous
+  /// value never gets ready here. readLatestRaw() reads without any check.
+  /// Transaction count: none when refused; otherwise one conversion-register
+  /// read, plus the CONFIG read that readConversionReady() may perform first in
+  /// single-shot mode.
+  /// @param[out] out Signed conversion code; unchanged on failure.
+  /// @return OK on a successful register read; CONVERSION_NOT_READY;
+  /// CONFIG_UNKNOWN while the conversion state is uncertain or continuous
+  /// sampling was stopped, recover first; NOT_INITIALIZED; BUSY for an active
+  /// operation; otherwise the readiness or transport failure.
   Status readRaw(int16_t& out);
 
   /// Read a signed sample and scale it using the active gain.
@@ -699,9 +709,10 @@ public:
   /// @return Status::Ok() on a successful sample read and conversion.
   Status readVoltage(float& volts);
 
-  /// Read the latest conversion register value immediately.
-  /// In continuous mode this is the latest register contents and does not wait
-  /// for a fresh sample interval. In single-shot mode this bypasses readiness
+  /// Read the latest conversion register value immediately, without a check.
+  /// The value can be from before the last setting change or restart, and the
+  /// call also works while the conversion state is uncertain. readRaw() is the
+  /// checked call. In single-shot mode this bypasses readiness
   /// checks and should be used only when the caller has established readiness.
   /// A bypass read alone cannot establish idle. If a direct single shot is
   /// still tracked, call readConversionReady() to confirm completion before
@@ -970,6 +981,8 @@ public:
   /// Set comparator mode. Cache changes commit only after I2C success.
   /// Success promotes the desired profile and sets trust UNKNOWN; complete a
   /// verified apply/recover before the next typed owner read.
+  /// Like every setter that writes CONFIG, the comparator setters also drop a
+  /// waiting direct value, although it does not depend on them.
   /// Transaction count: one CONFIG write.
   /// @param mode Traditional or window comparator mode.
   /// @return Status::Ok() when CONFIG was written.
@@ -1076,6 +1089,7 @@ private:
 
   // === Internal ===
   Status _readConversionReadyAt(uint32_t nowMs, bool& ready);
+  uint32_t _continuousElapsedMs() const;
   void _restartContinuousTiming(uint32_t minimumLeadMs);
   Status _probeRaw();
   Status _applyCachedConfigSynchronously();
@@ -1179,6 +1193,7 @@ private:
   bool _conversionStartMsValid = false;
   int16_t _lastRawValue = 0;
   uint32_t _continuousLeadMs = 0;  // Wait before one full current-rate period.
+  uint32_t _continuousSettleMs = 0;  // Until a value with the present settings exists.
   uint32_t _lastServiceMs = 0;     // Last observed time without a clock hook.
 };
 

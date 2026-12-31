@@ -1720,7 +1720,10 @@ void processCommand(const String& cmdLine) {
   } else if (cmd == "raw") {
     printActiveAddress();
     int16_t raw = 0;
-    auto st = device.readRaw(raw);
+    // In continuous mode this command shows the register as it is.
+    auto st = device.getConfig().mode == ADS1115::Mode::CONTINUOUS
+                  ? device.readLatestRaw(raw)
+                  : device.readRaw(raw);
     if (st.ok()) {
       Serial.printf("  Raw: %d\n", raw);
       LOGV(verboseMode, "  Voltage: %.6f V", device.rawToVoltage(raw));

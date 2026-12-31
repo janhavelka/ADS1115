@@ -286,7 +286,7 @@ enum class DriverState : uint8_t {
   UNINIT,    // No successful initialization; also after end()/unbind()
   READY,     // Operational, consecutiveFailures == 0
   DEGRADED,  // 1 <= consecutiveFailures < offlineThreshold
-  OFFLINE    // consecutiveFailures >= offlineThreshold
+  OFFLINE    // consecutiveFailures >= offlineThreshold; never when it is 0
 };
 ```
 
@@ -309,7 +309,7 @@ Register helpers (_readRegister16Tracked, _writeRegister16Tracked)
     ↓
 TRACKED wrappers (_i2cWriteReadTracked, _i2cWriteTracked)
     ↓  <- _updateHealth() called here ONLY
-RAW wrappers (_i2cWriteReadRaw, _i2cWriteRaw)
+RAW wrappers (_i2cWriteReadRaw, _i2cWriteRaw, _i2cReadRaw)
     ↓
 Injected transport callbacks (DriverConfig/Config)
 ```
@@ -317,7 +317,8 @@ Injected transport callbacks (DriverConfig/Config)
 **Rules:**
 - Public API methods NEVER call `_updateHealth()` directly
 - Tracked register helpers use TRACKED wrappers -> health updated automatically
-- `probe()` uses RAW wrappers -> no health tracking (diagnostic only)
+- `probe()`, `generalCallReset()` and `readAlertResponse()` use RAW wrappers ->
+  no health tracking
 - Owner initialization and recovery use a tracked CONFIG read for their probe
   step, so all attempted owner transport is counted. Public `probe()` remains raw.
 

@@ -425,6 +425,7 @@ void ADS1115::unbind() {
   _conversionStartMs = 0;
   _conversionStartMsValid = false;
   _continuousLeadMs = 0;
+  _continuousSettleMs = 0;
   _lastServiceMs = 0;
   _lastRawValue = 0;
   _sampleSequence = 0;
@@ -884,6 +885,7 @@ PollResult ADS1115::poll(uint32_t nowMs, uint8_t maxTransactions) {
         }
         _conversionStarted = (_config.mode == Mode::CONTINUOUS);
         _continuousLeadMs = _conversionStarted ? getConversionTimeMs() : 0U;
+        _continuousSettleMs = 2U * _continuousLeadMs;
         _conversionReady = false;
         // The CONFIG verification callback can block after nowMs was sampled.
         // Arm continuous settling only from a later readiness/service call.
@@ -1236,9 +1238,7 @@ Status ADS1115::begin(const Config& config) {
   _config.alertRdyPin = requestedConfig.alertRdyPin;
   _config.gpioRead = requestedConfig.gpioRead;
   _config.gpioUser = requestedConfig.gpioUser;
-  _config.offlineThreshold = requestedConfig.offlineThreshold == 0
-                                 ? 1
-                                 : requestedConfig.offlineThreshold;
+  _config.offlineThreshold = requestedConfig.offlineThreshold;
 
   const uint32_t nowMs = requestedConfig.nowMs != nullptr
                              ? requestedConfig.nowMs(requestedConfig.timeUser)
@@ -1661,6 +1661,7 @@ Status ADS1115::_readConversionReadyAt(uint32_t nowMs, bool& ready) {
     _conversionStarted = continuous;
     _conversionReady = true;
     _continuousLeadMs = 0;
+    _continuousSettleMs = 0;
     ready = true;
     return Status::Ok();
   }
@@ -1708,16 +1709,18 @@ Status ADS1115::readRaw(int16_t& out) {
     return _jobBusyStatus();
   }
 
-  if (_config.mode == Mode::SINGLE_SHOT) {
-    if (!_conversionReady) {
-      bool ready = false;
-      Status st = readConversionReady(ready);
-      if (!st.ok()) {
-        return st;
-      }
-      if (!ready) {
-        return Status::Error(Err::CONVERSION_NOT_READY, "Conversion not ready");
-      }
+  if (!_conversionReady) {
+    bool ready = false;
+    Status st = readConversionReady(ready);
+    if (!st.ok()) {
+      return st;
+    }
+    // A continuous value may be read twice. Only one from before the last start
+    // or setting change is refused.
+    const bool settled = _config.mode == Mode::CONTINUOUS &&
+                         _continuousElapsedMs() >= _continuousSettleMs;
+    if (!ready && !settled) {
+      return Status::Error(Err::CONVERSION_NOT_READY, "Conversion not ready");
     }
   }
 
@@ -2738,7 +2741,8 @@ Status ADS1115::_updateHealth(const Status& st) {
     }
 
     if (_initialized) {
-      if (_consecutiveFailures >= _config.offlineThreshold) {
+      if (_config.offlineThreshold != 0 &&
+          _consecutiveFailures >= _config.offlineThreshold) {
         _driverState = DriverState::OFFLINE;
       } else {
         _driverState = DriverState::DEGRADED;
@@ -2753,25 +2757,31 @@ Status ADS1115::_updateHealth(const Status& st) {
 // Internal
 // ============================================================================
 
+uint32_t ADS1115::_continuousElapsedMs() const {
+  // Without a hook, credit only time already observed by service().
+  const uint32_t observedMs = _config.nowMs != nullptr ? _nowMs() : _lastServiceMs;
+  return _conversionStartMsValid ? elapsedSince(observedMs, _conversionStartMs) : 0U;
+}
+
 void ADS1115::_restartContinuousTiming(uint32_t minimumLeadMs) {
   // TI SBAS444E section 7.4.2.2: an in-flight conversion keeps its old
   // settings. Carry only its remaining time, never the whole settling wait.
   // A latest read adds no lead, but still requires one period after the read.
-  const uint32_t nowMs = _nowMs();
+  const uint32_t elapsedMs = _continuousElapsedMs();
   if (!_conversionStarted) {
     // A stopped ADC has no old conversion, even if the cached mode is continuous.
     _continuousLeadMs = getConversionTimeMs();
   } else {
-    // Without a hook, credit only time already observed by service().
-    const uint32_t observedMs = _config.nowMs != nullptr ? nowMs : _lastServiceMs;
-    const uint32_t elapsedMs = _conversionStartMsValid
-                                   ? elapsedSince(observedMs, _conversionStartMs) : 0U;
     const uint32_t remainingMs = _continuousLeadMs - std::min(_continuousLeadMs, elapsedMs);
     _continuousLeadMs = std::max(remainingMs, minimumLeadMs);
   }
+  // A read moves the start of the timing, but not the end of the settling.
+  _continuousSettleMs = minimumLeadMs != 0U
+                            ? _continuousLeadMs + getConversionTimeMs()
+                            : _continuousSettleMs - std::min(_continuousSettleMs, elapsedMs);
   _conversionStarted = true;
   _conversionReady = false;
-  _conversionStartMs = nowMs;
+  _conversionStartMs = _nowMs();
   _conversionStartMsValid = _config.nowMs != nullptr;
 }
 
