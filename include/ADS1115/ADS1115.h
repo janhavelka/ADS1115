@@ -337,7 +337,8 @@ public:
   PollResult poll(uint32_t nowMs, uint8_t maxTransactions = 1);
   /// Request cancellation without I2C.
   /// A confirmed or ambiguous conversion start enters bus-silent wait-idle
-  /// reconciliation; the abandoned sample is never published or reused.
+  /// reconciliation; the abandoned sample is never published or reused. The same
+  /// applies between the CONFIG write of a continuous profile and its readback.
   /// Cancelling after an unverified hardware effect sets hardwareConfigDirty()
   /// and moves configuration trust to UNKNOWN; a full verified replay is needed
   /// before the next typed read. Once CONFIG and OS idle are verified, cancelling
@@ -1000,6 +1001,7 @@ private:
                          OperationToken& token);
   bool _deadlineReached(uint32_t nowMs) const;
   bool _singleShotMayBeActive() const;
+  bool _modeWriteMayStillConvert() const;
   DataRate _operationGuardDataRate() const;
   Status _activeHardwareBusyStatus() const;
   void _resetOperationScratch();

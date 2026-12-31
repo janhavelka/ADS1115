@@ -608,7 +608,7 @@ PollResult ADS1115::poll(uint32_t nowMs, uint8_t maxTransactions) {
       _replaceHardwareConfigDirty(timeout);
       return _abandonConversion(timeout, OperationState::TIMED_OUT, 0);
     }
-    if (_shutdownWaitForIdle && _jobAnyWriteConfirmed && _conversionStarted) {
+    if (_modeWriteMayStillConvert()) {
       _replaceHardwareConfigDirty(timeout);
       return _abandonConversion(timeout, OperationState::TIMED_OUT, 0);
     }
@@ -785,6 +785,13 @@ PollResult ADS1115::poll(uint32_t nowMs, uint8_t maxTransactions) {
               _jobAnyWriteConfirmed) {
             _requireConversionReconciliation();
             return _abandonConversion(st, OperationState::FAILED, used);
+          }
+          if (st.code == Err::READBACK_MISMATCH &&
+              ((observedConfig & cmd::MASK_MODE) == cmd::MODE_CONTINUOUS ||
+               (observedConfig & cmd::MASK_OS) != cmd::OS_IDLE)) {
+            // The chip converts although this profile asked for idle. Block a
+            // direct start and make the next apply stop it first.
+            _requireConversionReconciliation();
           }
           return _finishOperation(st, OperationState::FAILED, used);
         }
@@ -1078,7 +1085,7 @@ CancelDisposition ADS1115::cancelActiveOperation() {
       _jobState == JobState::WAIT_IDLE_AFTER_ABANDON) {
     return CancelDisposition::RECONCILIATION_REQUIRED;
   }
-  if (_shutdownWaitForIdle && _jobAnyWriteConfirmed && _conversionStarted) {
+  if (_modeWriteMayStillConvert()) {
     _replaceHardwareConfigDirty(cancelled);
     (void)_abandonConversion(cancelled, OperationState::CANCELLED, 0);
     return CancelDisposition::RECONCILIATION_REQUIRED;
@@ -1300,7 +1307,9 @@ Status ADS1115::shutdown() {
           const Status stalled = Status::Error(Err::CLOCK_STALLED,
                                                "Timebase did not advance",
                                                static_cast<int32_t>(sameTickPolls));
-          if (_jobAnyWriteConfirmed && _conversionStarted) {
+          if (_operationState == OperationState::RECONCILING) {
+            // An earlier failure owns the result and the dirty record.
+          } else if (_jobAnyWriteConfirmed && _conversionStarted) {
             _replaceHardwareConfigDirty(stalled);
             (void)_abandonConversion(stalled, OperationState::FAILED, 0);
           } else {
@@ -1700,7 +1709,9 @@ Status ADS1115::readBlocking(int16_t& out, uint32_t timeoutMs) {
         const Status stalled = Status::Error(Err::CLOCK_STALLED,
                                              "Timebase did not advance",
                                              static_cast<int32_t>(sameTickPolls));
-        if (_jobStartWriteAttempted) {
+        if (_operationState == OperationState::RECONCILING) {
+          // An earlier failure owns the result.
+        } else if (_jobStartWriteAttempted) {
           (void)_abandonConversion(stalled, OperationState::FAILED, 0);
         } else {
           (void)_finishOperation(stalled, OperationState::FAILED, 0);
@@ -2348,6 +2359,13 @@ bool ADS1115::_singleShotMayBeActive() const {
          (_config.mode == Mode::SINGLE_SHOT && _conversionStarted) ||
          (_operationKind == OperationKind::READ_SINGLE_SHOT &&
           (_jobStartWriteAttempted || _jobActive));
+}
+
+// True after a mode change was written and before idle or the new continuous
+// profile is verified. Ending the job here needs the quiet interval first.
+bool ADS1115::_modeWriteMayStillConvert() const {
+  return _jobAnyWriteConfirmed &&
+         (_shutdownWaitForIdle || _conversionNeedsReconciliation);
 }
 
 DataRate ADS1115::_operationGuardDataRate() const {

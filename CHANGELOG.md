@@ -21,6 +21,17 @@ Dates follow the [published GitHub releases](https://github.com/janhavelka/ADS11
   comparator no longer sees a high threshold at or below the low one.
 - A shutdown from `UNKNOWN` trust no longer edits the retained last verified
   profile record.
+- `readBlocking()` and `shutdown()` keep the first failure in the terminal result
+  and in the dirty diagnostic when the clock also stalls. The call itself still
+  returns `CLOCK_STALLED`.
+- A cancel or deadline between the CONFIG write of a continuous profile and its
+  readback now waits the quiet interval (`RECONCILIATION_REQUIRED`) before the
+  terminal result, for initialize, apply and recover.
+- A final CONFIG readback that shows a converting device after a single-shot
+  apply blocks a direct start. The next apply or recovery stops the device first.
+- The Arduino example adapters report Wire result 2 as `I2C_ERROR` with detail 2.
+  Arduino-ESP32 also returns it for lock and controller failures, so it is no
+  proof of an address NACK.
 - Continuous readiness now accounts for a slower conversion still running
   across rate changes, repeated CONFIG updates and early register reads.
   An interrupted shutdown or replay can no longer report fresh samples

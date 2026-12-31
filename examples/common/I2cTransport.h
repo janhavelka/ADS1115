@@ -45,8 +45,10 @@ inline ADS1115::Status mapWireStatus(uint8_t result) {
       return ADS1115::Status::Error(ADS1115::Err::INVALID_PARAM,
                                     "I2C data too long", result);
     case 2:
-      return ADS1115::Status::Error(ADS1115::Err::I2C_NACK_ADDR,
-                                    "I2C address NACK", result);
+      // Arduino-ESP32 also returns 2 for lock and controller failures, so this
+      // is no proof that the address phase failed.
+      return ADS1115::Status::Error(ADS1115::Err::I2C_ERROR,
+                                    "I2C error, phase not proven", result);
     case 3:
       return ADS1115::Status::Error(ADS1115::Err::I2C_NACK_DATA,
                                     "I2C data NACK", result);

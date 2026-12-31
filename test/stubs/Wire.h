@@ -14,6 +14,7 @@ public:
   uint32_t _beginCalls = 0;
   uint32_t _beginFrequency = 0;
   uint32_t _clockCalls = 0;
+  uint8_t _endResult = 0;
   bool begin(int, int, uint32_t frequency = 0) {
     ++_beginCalls;
     _beginFrequency = frequency;
@@ -39,7 +40,7 @@ public:
     _txLen += accepted;
     return accepted;
   }
-  uint8_t endTransmission(bool = true) { return 0; }
+  uint8_t endTransmission(bool = true) { return _endResult; }
 
   size_t requestFrom(uint8_t, size_t len) {
     _rxLen = len;

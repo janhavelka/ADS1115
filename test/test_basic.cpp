@@ -7581,6 +7581,247 @@ void test_untrusted_shutdown_keeps_the_last_verified_record() {
   TEST_ASSERT_EQUAL_UINT32(before.generation + 1U, after.generation);
 }
 
+// M1#4: the stalled clock is a second fault. It must not replace the first one.
+void test_blocking_read_stall_keeps_the_ambiguous_start_error() {
+  FakeBus bus;
+  ADS1115::ADS1115 dev;
+  TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+  resetIoCounters(bus);
+  bus.failWriteOnCall = 1U;
+  bus.applyFailedWrite = true;
+  bus.failWriteStatus = Status::Error(Err::I2C_TIMEOUT, "ambiguous start", -201);
+  int16_t raw = 77;
+  TEST_ASSERT_TRUE(dev.readBlocking(raw, 500U).is(Err::CLOCK_STALLED));
+  TEST_ASSERT_EQUAL_INT16(77, raw);
+  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(OperationState::RECONCILING),
+                          static_cast<uint8_t>(dev.operationState()));
+  assertDirtyDiagnostic(dev, Err::I2C_TIMEOUT, -201);
+
+  const OperationToken token = dev.activeOperationToken();
+  TEST_ASSERT_FALSE(dev.poll(bus.nowMs, 3U).done);
+  TEST_ASSERT_FALSE(dev.poll(bus.nowMs + 139U, 3U).done);
+  TEST_ASSERT_TRUE(dev.poll(bus.nowMs + 140U, 3U).done);
+  OperationResult result;
+  TEST_ASSERT_TRUE(dev.takeResult(token, result).ok());
+  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(OperationState::FAILED),
+                          static_cast<uint8_t>(result.state));
+  TEST_ASSERT_TRUE(result.status.is(Err::I2C_TIMEOUT));
+  TEST_ASSERT_EQUAL_INT32(-201, result.status.detail);
+  TEST_ASSERT_TRUE(result.hardwareStateUncertain);
+  TEST_ASSERT_FALSE(result.sampleValid);
+  assertNoIoSince(bus, 1U, 0U);
+}
+
+// M1#5: the same for a failed shutdown verification.
+void test_shutdown_stall_keeps_the_verification_error() {
+  FakeBus bus;
+  ADS1115::ADS1115 dev;
+  TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+  resetIoCounters(bus);
+  bus.failReadOnCall = 1U;
+  bus.failReadStatus = Status::Error(Err::I2C_BUS, "verify", -202);
+  TEST_ASSERT_TRUE(dev.shutdown().is(Err::CLOCK_STALLED));
+  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(OperationState::RECONCILING),
+                          static_cast<uint8_t>(dev.operationState()));
+  assertDirtyDiagnostic(dev, Err::I2C_BUS, -202);
+
+  const OperationToken token = dev.activeOperationToken();
+  TEST_ASSERT_FALSE(dev.poll(bus.nowMs, 3U).done);
+  TEST_ASSERT_TRUE(dev.poll(bus.nowMs + 140U, 3U).done);
+  OperationResult result;
+  TEST_ASSERT_TRUE(dev.takeResult(token, result).ok());
+  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(OperationState::FAILED),
+                          static_cast<uint8_t>(result.state));
+  TEST_ASSERT_TRUE(result.status.is(Err::I2C_BUS));
+  TEST_ASSERT_EQUAL_INT32(-202, result.status.detail);
+  TEST_ASSERT_TRUE(result.hardwareStateUncertain);
+  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(ConfigurationState::UNKNOWN),
+                          static_cast<uint8_t>(dev.configurationState()));
+  assertDirtyDiagnostic(dev, Err::I2C_BUS, -202);
+  assertNoIoSince(bus, 1U, 1U);
+}
+
+// M2#1: between the CONFIG write of a continuous profile and its readback the
+// ADC may convert. Cancel and deadline must pass the quiet interval first.
+void test_unverified_continuous_apply_reconciles_after_cancel_and_deadline() {
+  const OperationKind kinds[] = {OperationKind::INITIALIZE, OperationKind::APPLY_PROFILE,
+                                 OperationKind::RECOVER};
+  const JobState pending[] = {JobState::APPLY_VERIFY_LOW_THRESHOLD,
+                              JobState::APPLY_VERIFY_HIGH_THRESHOLD,
+                              JobState::APPLY_VERIFY_CONFIG};
+  DeviceProfile continuous = makeDeviceProfile();
+  continuous.mode = Mode::CONTINUOUS;
+  for (const OperationKind kind : kinds) {
+    for (const JobState stop : pending) {
+      for (uint8_t cancel = 0; cancel < 2U; ++cancel) {
+        FakeBus bus;
+        ADS1115::ADS1115 dev;
+        OperationToken token;
+        if (kind == OperationKind::APPLY_PROFILE) {
+          (void)initializeOwnerSafe(dev, bus, makeDeviceProfile());
+          TEST_ASSERT_TRUE(dev.startApplyProfile(continuous, 200U, 700U, token).inProgress());
+        } else {
+          TEST_ASSERT_TRUE(dev.bind(makeDriverConfig(bus), continuous).ok());
+          TEST_ASSERT_TRUE((kind == OperationKind::INITIALIZE
+                                ? dev.startInitialize(200U, 700U, token)
+                                : dev.startRecover(200U, 700U, token)).inProgress());
+        }
+        while (dev.jobState() != stop) {
+          TEST_ASSERT_FALSE(dev.poll(200U, 1U).done);
+        }
+        const uint32_t writes = bus.writeCalls;
+        const uint32_t reads = bus.readCalls;
+        const Err reason = cancel != 0U ? Err::CANCELLED : Err::TIMEOUT;
+        if (cancel != 0U) {
+          TEST_ASSERT_EQUAL_UINT8(
+              static_cast<uint8_t>(CancelDisposition::RECONCILIATION_REQUIRED),
+              static_cast<uint8_t>(dev.cancelActiveOperation()));
+        } else {
+          const PollResult late = dev.poll(700U, 3U);
+          TEST_ASSERT_FALSE(late.done);
+          TEST_ASSERT_TRUE(late.status.is(Err::TIMEOUT));
+        }
+        OperationResult result;
+        TEST_ASSERT_TRUE(dev.takeResult(token, result).is(Err::RESULT_NOT_AVAILABLE));
+        assertDirtyDiagnostic(dev, reason, 0);
+        TEST_ASSERT_FALSE(dev.poll(710U, 3U).done);
+        TEST_ASSERT_FALSE(dev.poll(849U, 3U).done);
+        TEST_ASSERT_TRUE(dev.poll(850U, 3U).done);
+        TEST_ASSERT_TRUE(dev.takeResult(token, result).ok());
+        TEST_ASSERT_TRUE(result.status.is(reason));
+        TEST_ASSERT_EQUAL_UINT8(
+            static_cast<uint8_t>(cancel != 0U ? OperationState::CANCELLED
+                                              : OperationState::TIMED_OUT),
+            static_cast<uint8_t>(result.state));
+        TEST_ASSERT_TRUE(result.hardwareStateUncertain);
+        TEST_ASSERT_FALSE(result.sampleValid);
+        assertNoIoSince(bus, writes, reads);
+
+        // Waiting cannot stop a continuous ADC, so ordinary use stays closed.
+        TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(ConfigurationState::UNKNOWN),
+                                static_cast<uint8_t>(dev.configurationState()));
+        TEST_ASSERT_TRUE(dev.startRecover(900U, 1900U, token).inProgress());
+        TEST_ASSERT_FALSE(dev.poll(900U, 2U).done);
+        TEST_ASSERT_EQUAL_UINT32(writes + 1U, bus.writeCalls);
+        TEST_ASSERT_EQUAL_HEX16(cmd::MODE_SINGLE_SHOT,
+                                bus.lastWriteValue & cmd::MASK_MODE);
+      }
+    }
+  }
+}
+
+// M2#2: CONFIG read back as converting after an ordinary apply of idle settings.
+void test_apply_readback_that_shows_conversion_blocks_a_direct_start() {
+  struct Case { uint16_t xorMask; bool converting; };
+  const Case cases[] = {{cmd::MASK_MODE, true},
+                        {static_cast<uint16_t>(cmd::MASK_OS | cmd::MASK_DR), true},
+                        {cmd::MASK_DR, false}};
+  for (const Case& c : cases) {
+    FakeBus bus;
+    ADS1115::ADS1115 dev;
+    (void)initializeOwnerSafe(dev, bus, makeDeviceProfile());
+    resetIoCounters(bus);
+    OperationToken token;
+    TEST_ASSERT_TRUE(dev.startApplyProfile(makeDeviceProfile(), 200U, 1200U, token).inProgress());
+    bus.configReadXorMask = c.xorMask;
+    TEST_ASSERT_FALSE(dev.poll(200U, 3U).done);
+    const PollResult failed = dev.poll(200U, 3U);
+    TEST_ASSERT_TRUE(failed.done);
+    TEST_ASSERT_TRUE(failed.status.is(Err::READBACK_MISMATCH));
+    OperationResult result;
+    TEST_ASSERT_TRUE(dev.takeResult(token, result).ok());
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(OperationState::FAILED),
+                            static_cast<uint8_t>(result.state));
+    bus.configReadXorMask = 0;
+    resetIoCounters(bus);
+    if (c.converting) {
+      TEST_ASSERT_TRUE(dev.startConversion().is(Err::BUSY));
+      assertNoIoSince(bus, 0U, 0U);
+    }
+    TEST_ASSERT_TRUE(dev.startApplyProfile(makeDeviceProfile(), 300U, 1300U, token).inProgress());
+    TEST_ASSERT_FALSE(dev.poll(300U, 3U).done);
+    if (!c.converting) {
+      TEST_ASSERT_EQUAL_UINT32(3U, bus.writeCalls);
+      TEST_ASSERT_TRUE(dev.poll(300U, 3U).done);
+      continue;
+    }
+    // Probe, stop, 140 ms quiet, then the profile.
+    assertNoIoSince(bus, 1U, 1U);
+    TEST_ASSERT_EQUAL_UINT8(cmd::REG_CONFIG, bus.lastWriteReg);
+    TEST_ASSERT_EQUAL_HEX16(cmd::MODE_SINGLE_SHOT, bus.lastWriteValue & cmd::MASK_MODE);
+    TEST_ASSERT_FALSE(dev.poll(301U, 3U).done);
+    TEST_ASSERT_FALSE(dev.poll(440U, 3U).done);
+    assertNoIoSince(bus, 1U, 1U);
+    TEST_ASSERT_FALSE(dev.poll(441U, 3U).done);
+    TEST_ASSERT_FALSE(dev.poll(441U, 3U).done);
+    TEST_ASSERT_TRUE(dev.poll(441U, 3U).done);
+    TEST_ASSERT_TRUE(dev.takeResult(token, result).ok());
+    TEST_ASSERT_TRUE(result.status.ok());
+    TEST_ASSERT_TRUE(dev.startConversion().inProgress());
+  }
+}
+
+// A failed final read carries no CONFIG word, so it proves no conversion.
+void test_apply_readback_transport_failure_is_no_conversion_evidence() {
+  FakeBus bus;
+  ADS1115::ADS1115 dev;
+  (void)initializeOwnerSafe(dev, bus, makeDeviceProfile());
+  resetIoCounters(bus);
+  bus.failReadOnCall = 3U;
+  OperationToken token;
+  TEST_ASSERT_TRUE(dev.startApplyProfile(makeDeviceProfile(), 200U, 1200U, token).inProgress());
+  TEST_ASSERT_FALSE(dev.poll(200U, 3U).done);
+  TEST_ASSERT_TRUE(dev.poll(200U, 3U).status.is(Err::I2C_ERROR));
+  OperationResult result;
+  TEST_ASSERT_TRUE(dev.takeResult(token, result).ok());
+  assertNoIoSince(bus, 3U, 3U);
+  resetIoCounters(bus);
+  TEST_ASSERT_TRUE(dev.startApplyProfile(makeDeviceProfile(), 300U, 1300U, token).inProgress());
+  TEST_ASSERT_FALSE(dev.poll(300U, 3U).done);
+  assertNoIoSince(bus, 3U, 0U);
+}
+
+// M1#10: Wire result 2 does not prove the address phase.
+void test_example_wire_result_two_is_a_general_error() {
+  const Err expected[] = {Err::OK, Err::INVALID_PARAM, Err::I2C_ERROR, Err::I2C_NACK_DATA,
+                          Err::I2C_BUS, Err::I2C_TIMEOUT, Err::I2C_ERROR};
+  const uint8_t data[] = {cmd::REG_CONFIG, 0x05U, 0x83U};
+  for (uint8_t code = 0; code < 7U; ++code) {
+    TwoWire wire;
+    wire._endResult = code;
+    const Status st = transport::wireWrite(0x48, data, sizeof(data), 10U, &wire);
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(expected[code]),
+                            static_cast<uint8_t>(st.code));
+    TEST_ASSERT_EQUAL_INT32(code, st.detail);
+  }
+}
+
+// Old uncertainty alone is no effect of the new job: it may end at once.
+void test_recover_before_its_first_write_ends_without_a_quiet_interval() {
+  for (uint8_t cancel = 0; cancel < 2U; ++cancel) {
+    FakeBus bus;
+    ADS1115::ADS1115 dev;
+    (void)initializeOwnerSafe(dev, bus, makeDeviceProfile());
+    TEST_ASSERT_TRUE(dev.writeRegister16(cmd::REG_CONFIG, 0x0583U).ok());
+    resetIoCounters(bus);
+    OperationToken token;
+    TEST_ASSERT_TRUE(dev.startRecover(200U, 700U, token).inProgress());
+    TEST_ASSERT_FALSE(dev.poll(200U, 1U).done);
+    if (cancel != 0U) {
+      TEST_ASSERT_EQUAL_UINT8(
+          static_cast<uint8_t>(CancelDisposition::CANCELLED_BEFORE_EFFECT),
+          static_cast<uint8_t>(dev.cancelActiveOperation()));
+    } else {
+      TEST_ASSERT_TRUE(dev.poll(700U, 1U).done);
+    }
+    OperationResult result;
+    TEST_ASSERT_TRUE(dev.takeResult(token, result).ok());
+    TEST_ASSERT_TRUE(result.status.is(cancel != 0U ? Err::CANCELLED : Err::TIMEOUT));
+    TEST_ASSERT_TRUE(result.hardwareStateUncertain);
+    assertNoIoSince(bus, 0U, 1U);
+  }
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_example_bus_clear_releases_lines_and_bounds_stuck_clock);
@@ -7821,5 +8062,12 @@ int main() {
   RUN_TEST(test_queue_enable_accepts_ordered_and_ready_thresholds);
   RUN_TEST(test_threshold_update_order_never_exposes_an_unusable_pair);
   RUN_TEST(test_untrusted_shutdown_keeps_the_last_verified_record);
+  RUN_TEST(test_blocking_read_stall_keeps_the_ambiguous_start_error);
+  RUN_TEST(test_shutdown_stall_keeps_the_verification_error);
+  RUN_TEST(test_unverified_continuous_apply_reconciles_after_cancel_and_deadline);
+  RUN_TEST(test_apply_readback_that_shows_conversion_blocks_a_direct_start);
+  RUN_TEST(test_apply_readback_transport_failure_is_no_conversion_evidence);
+  RUN_TEST(test_example_wire_result_two_is_a_general_error);
+  RUN_TEST(test_recover_before_its_first_write_ends_without_a_quiet_interval);
   return UNITY_END();
 }
