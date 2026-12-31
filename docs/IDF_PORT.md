@@ -64,17 +64,19 @@ an address NACK. The driver converts unsupported callback `IN_PROGRESS` to
 ## Verification And Identity Limits
 
 Owner initialization/recovery normally performs a CONFIG reachability read,
-three writes, and three readbacks: seven callbacks. If conversion activity is
+three writes, and three readbacks: seven callbacks. An enabled comparator adds
+one CONFIG write that switches it off first. If conversion activity is
 uncertain or the probe shows continuous mode or OS busy, it first writes
 single-shot mode, waits the conservative 8-SPS interval (140 ms), and verifies
 CONFIG and OS idle before the full replay. That path uses eight callbacks plus
 idle-readiness polls, whose retries remain bounded by the operation deadline.
 An initial OS-idle read cannot by itself clear retained conversion uncertainty.
 
-Profile apply normally uses six callbacks. Tracked continuous or uncertain
-conversion state adds the same probe/idle preflight, for up to eight callbacks
-plus idle-readiness polls. Include the wait, all callback timeout caps, readiness
-retries, and scheduler jitter in the owner deadline.
+Profile apply normally uses six callbacks, seven with an enabled comparator.
+Tracked continuous or uncertain conversion state adds the same probe/idle
+preflight, for up to eight callbacks plus idle-readiness polls. Include the
+wait, all callback timeout caps, readiness retries, and scheduler jitter in the
+owner deadline.
 
 CONFIG comparison masks dynamic OS/status bits when checking writable fields,
 but single-shot initialization/replay and shutdown also require a separate OS

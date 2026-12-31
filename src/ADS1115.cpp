@@ -137,14 +137,8 @@ bool isReadyThresholdPattern(int16_t low, int16_t high) {
   return low >= 0 && high < 0;
 }
 
-Status validateRetainedThresholds(ComparatorQueue queue, const Config& cfg) {
-  if (queue == ComparatorQueue::DISABLE ||
-      cfg.compThresholdHigh > cfg.compThresholdLow ||
-      isReadyThresholdPattern(cfg.compThresholdLow, cfg.compThresholdHigh)) {
-    return Status::Ok();
-  }
-  return Status::Error(Err::INVALID_CONFIG,
-                       "Retained thresholds do not allow an enabled comparator");
+bool isUsableThresholdPair(int16_t low, int16_t high) {
+  return high > low || isReadyThresholdPattern(low, high);
 }
 
 DeviceProfile profileFromConfig(const Config& config) {
@@ -410,6 +404,8 @@ void ADS1115::unbind() {
   _initialized = false;
   _driverState = DriverState::UNINIT;
   _clearHardwareConfigDirty();
+  _thresholdsTrusted = false;
+  _comparatorMayRun = true;
   _configurationState = ConfigurationState::UNBOUND;
   _configurationStateBeforeOperation = ConfigurationState::UNBOUND;
   _configGeneration = 0;
@@ -594,6 +590,9 @@ Status ADS1115::startShutdown(uint32_t nowMs, uint32_t deadlineMs,
   _jobConfigRegister = _buildConfigRegisterFor(_desiredProfile,
                                                 _config.mux, _config.gain);
   _jobConfigRegister |= cmd::MASK_MODE;
+  if (!_checkComparatorUse(_desiredProfile.comparator.queue).ok()) {
+    _jobConfigRegister |= cmd::COMP_QUE_DISABLE;
+  }
   _jobState = JobState::SHUTDOWN_WRITE_CONFIG;
   _configurationState = ConfigurationState::APPLYING;
   return st;
@@ -681,7 +680,7 @@ PollResult ADS1115::poll(uint32_t nowMs, uint8_t maxTransactions) {
           // activity uncertainty.
           _requireConversionReconciliation();
           _resumeApplyAfterIdle = true;
-          _jobConfigRegister |= cmd::MODE_SINGLE_SHOT;
+          _jobConfigRegister |= cmd::MODE_SINGLE_SHOT | cmd::COMP_QUE_DISABLE;
           _jobState = JobState::SHUTDOWN_WRITE_CONFIG;
           continue;
         }
@@ -697,8 +696,15 @@ PollResult ADS1115::poll(uint32_t nowMs, uint8_t maxTransactions) {
         if (used >= budget) {
           return _pollResult(_lastJobStatus, used);
         }
-        Status st = _writeRegister16Tracked(
-            cmd::REG_LO_THRESH, static_cast<uint16_t>(_candidateProfile.comparator.lowThreshold));
+        // A comparator that may run must not see one old and one new threshold.
+        // Switch it off first, the final CONFIG of the verified profile turns it on.
+        const bool disableFirst = _comparatorMayRun;
+        Status st = disableFirst
+            ? _writeRegister16Tracked(cmd::REG_CONFIG,
+                                      static_cast<uint16_t>(_jobConfigRegister |
+                                          cmd::MODE_SINGLE_SHOT | cmd::COMP_QUE_DISABLE))
+            : _writeRegister16Tracked(cmd::REG_LO_THRESH, static_cast<uint16_t>(
+                                          _candidateProfile.comparator.lowThreshold));
         used++;
         if (!st.ok()) {
           if (_jobAnyWriteConfirmed || isUncertainWriteFailure(st.code)) {
@@ -714,7 +720,9 @@ PollResult ADS1115::poll(uint32_t nowMs, uint8_t maxTransactions) {
           return _finishOperation(st, OperationState::FAILED, used);
         }
         _jobAnyWriteConfirmed = true;
-        _jobState = JobState::APPLY_WRITE_HIGH_THRESHOLD;
+        if (!disableFirst) {
+          _jobState = JobState::APPLY_WRITE_HIGH_THRESHOLD;
+        }
         continue;
       }
 
@@ -731,7 +739,7 @@ PollResult ADS1115::poll(uint32_t nowMs, uint8_t maxTransactions) {
           return _finishOperation(st, OperationState::FAILED, used);
         }
         _jobAnyWriteConfirmed = true;
-        _jobState = JobState::APPLY_WRITE_CONFIG;
+        _jobState = JobState::APPLY_VERIFY_LOW_THRESHOLD;
         continue;
       }
 
@@ -747,7 +755,7 @@ PollResult ADS1115::poll(uint32_t nowMs, uint8_t maxTransactions) {
           return _finishOperation(st, OperationState::FAILED, used);
         }
         _jobAnyWriteConfirmed = true;
-        _jobState = JobState::APPLY_VERIFY_LOW_THRESHOLD;
+        _jobState = JobState::APPLY_VERIFY_CONFIG;
         continue;
       }
 
@@ -781,7 +789,8 @@ PollResult ADS1115::poll(uint32_t nowMs, uint8_t maxTransactions) {
           _replaceHardwareConfigDirty(st);
           return _finishOperation(st, OperationState::FAILED, used);
         }
-        _jobState = JobState::APPLY_VERIFY_CONFIG;
+        // Both thresholds are proven now, so the comparator may start.
+        _jobState = JobState::APPLY_WRITE_CONFIG;
         continue;
       }
 
@@ -874,6 +883,7 @@ PollResult ADS1115::poll(uint32_t nowMs, uint8_t maxTransactions) {
           _loadProfileIntoConfig(_candidateProfile);
           _configurationState = ConfigurationState::VERIFIED;
           _clearHardwareConfigDirty();
+          _thresholdsTrusted = true;
         }
         _initialized = true;
         _driverState = DriverState::READY;
@@ -1441,12 +1451,17 @@ Status ADS1115::invalidateDeviceState() {
   if (_jobActive) {
     return _jobBusyStatus();
   }
-  _replaceHardwareConfigDirty(
+  _loseDeviceState(
       Status::Error(Err::CONFIG_UNKNOWN, "Device state invalidated by the application"));
+  return Status::Ok();
+}
+
+void ADS1115::_loseDeviceState(const Status& cause) {
+  _replaceHardwareConfigDirty(cause);
+  _thresholdsTrusted = false;
   // Nothing proves that the chip is idle. This also drops a waiting value and
   // makes the next recovery stop the chip and wait first.
   _requireConversionReconciliation();
-  return Status::Ok();
 }
 
 Status ADS1115::generalCallReset() {
@@ -1463,9 +1478,8 @@ Status ADS1115::generalCallReset() {
   }
   // An acknowledge can come from any device, so not even success proves the
   // state of this chip.
-  _replaceHardwareConfigDirty(
+  _loseDeviceState(
       st.ok() ? Status::Error(Err::CONFIG_UNKNOWN, "General call reset sent") : st);
-  _requireConversionReconciliation();
   return st;
 }
 
@@ -1565,12 +1579,16 @@ Status ADS1115::startConversion(Mux mux) {
   if (_singleShotMayBeActive()) {
     return Status::Error(Err::BUSY, "Conversion already in progress");
   }
+  Status st = _checkComparatorUse(_config.compQueue);
+  if (!st.ok()) {
+    return st;
+  }
 
   Mux prevMux = _config.mux;
   _config.mux = mux;
 
   uint16_t configReg = _buildConfigRegister() | cmd::OS_START;
-  Status st = _writeRegister16Tracked(cmd::REG_CONFIG, configReg);
+  st = _writeRegister16Tracked(cmd::REG_CONFIG, configReg);
   const bool completionMsValid = _config.nowMs != nullptr;
   const uint32_t completionMs = completionMsValid ? _nowMs() : 0;
   if (!st.ok()) {
@@ -2066,9 +2084,8 @@ Status ADS1115::writeConfig(uint16_t config) {
   // No range check is needed: every CONFIG field occupies its full encoding
   // space, so all 65536 bit patterns are legal register values on this part.
   // The queue also depends on the thresholds, which this call does not write.
-  const Status usable = validateRetainedThresholds(
-      static_cast<ComparatorQueue>((config & cmd::MASK_COMP_QUE) >> cmd::BIT_COMP_QUE),
-      _config);
+  const Status usable = _checkComparatorUse(
+      static_cast<ComparatorQueue>((config & cmd::MASK_COMP_QUE) >> cmd::BIT_COMP_QUE));
   if (!usable.ok()) {
     return usable;
   }
@@ -2147,6 +2164,16 @@ Status ADS1115::setThresholds(int16_t low, int16_t high) {
       low < _config.compThresholdHigh ||
       (low >= 0 && isReadyThresholdPattern(_config.compThresholdLow,
                                            _config.compThresholdHigh));
+  if (_comparatorMayRun) {
+    if (!_thresholdsTrusted) {
+      return Status::Error(Err::CONFIG_UNKNOWN,
+                           "Recover or disable the comparator before new thresholds");
+    }
+    if (!lowFirst && !isUsableThresholdPair(_config.compThresholdLow, high)) {
+      return Status::Error(Err::INVALID_CONFIG,
+                           "Disable the comparator before this threshold change");
+    }
+  }
   const uint8_t firstReg = lowFirst ? cmd::REG_LO_THRESH : cmd::REG_HI_THRESH;
   const uint8_t secondReg = lowFirst ? cmd::REG_HI_THRESH : cmd::REG_LO_THRESH;
   Status st = _writeRegister16Tracked(firstReg, static_cast<uint16_t>(lowFirst ? low : high));
@@ -2162,6 +2189,7 @@ Status ADS1115::setThresholds(int16_t low, int16_t high) {
 
   _config.compThresholdLow = low;
   _config.compThresholdHigh = high;
+  _thresholdsTrusted = true;
   _desiredProfile = profileFromConfig(_config);
   _configurationState = ConfigurationState::UNKNOWN;
   return Status::Ok();
@@ -2273,10 +2301,6 @@ Status ADS1115::setComparatorQueue(ComparatorQueue queue) {
   }
   if (_singleShotMayBeActive()) {
     return _activeHardwareBusyStatus();
-  }
-  const Status usable = validateRetainedThresholds(queue, _config);
-  if (!usable.ok()) {
-    return usable;
   }
   const ComparatorQueue oldQueue = _config.compQueue;
   _config.compQueue = queue;
@@ -2671,6 +2695,9 @@ Status ADS1115::_readRegister16Tracked(uint8_t reg, uint16_t& value) {
     return st;
   }
   value = (static_cast<uint16_t>(rx[0]) << 8) | rx[1];
+  if (reg == cmd::REG_CONFIG) {
+    _comparatorMayRun = (value & cmd::MASK_COMP_QUE) != cmd::COMP_QUE_DISABLE;
+  }
   return Status::Ok();
 }
 
@@ -2687,6 +2714,15 @@ Status ADS1115::_writeRegister16Tracked(uint8_t reg, uint16_t value) {
     static_cast<uint8_t>(value & 0xFF)
   };
   Status st = _i2cWriteTracked(tx, sizeof(tx));
+  if (st.ok() || isUncertainWriteFailure(st.code)) {
+    if (reg == cmd::REG_CONFIG) {
+      _comparatorMayRun =
+          !st.ok() || (value & cmd::MASK_COMP_QUE) != cmd::COMP_QUE_DISABLE;
+    } else {
+      // The caller proves the pair again when both registers hold it.
+      _thresholdsTrusted = false;
+    }
+  }
   if (reg == cmd::REG_CONFIG && isUncertainWriteFailure(st.code)) {
     _requireConversionReconciliation();
   } else if (st.ok() && reg == cmd::REG_CONFIG && _jobActive &&
@@ -2785,9 +2821,28 @@ void ADS1115::_restartContinuousTiming(uint32_t minimumLeadMs) {
   _conversionStartMsValid = _config.nowMs != nullptr;
 }
 
+// The comparator may run only with a usable pair that the chip surely holds.
+Status ADS1115::_checkComparatorUse(ComparatorQueue queue) const {
+  if (queue == ComparatorQueue::DISABLE) {
+    return Status::Ok();
+  }
+  if (!_thresholdsTrusted) {
+    return Status::Error(Err::CONFIG_UNKNOWN,
+                         "Recover the thresholds before comparator use");
+  }
+  return isUsableThresholdPair(_config.compThresholdLow, _config.compThresholdHigh)
+             ? Status::Ok()
+             : Status::Error(Err::INVALID_CONFIG,
+                             "Retained thresholds do not allow an enabled comparator");
+}
+
 Status ADS1115::_writeConfigOnly(uint32_t previousPeriodMs) {
+  Status st = _checkComparatorUse(_config.compQueue);
+  if (!st.ok()) {
+    return st;
+  }
   const bool wasConverting = _conversionStarted;
-  Status st = _writeRegister16Tracked(cmd::REG_CONFIG, _buildConfigRegister());
+  st = _writeRegister16Tracked(cmd::REG_CONFIG, _buildConfigRegister());
   if (!st.ok()) {
     _markHardwareConfigDirtyIfClean(st);
     return st;
@@ -2863,6 +2918,7 @@ void ADS1115::_markHardwareConfigDirtyIfClean(const Status& st) {
 
 void ADS1115::_noteObservedThreshold(uint16_t observed, int16_t expected) {
   if (static_cast<int16_t>(observed) != expected) {
+    _thresholdsTrusted = false;
     _markHardwareConfigDirtyIfClean(
         Status::Error(Err::READBACK_MISMATCH, "Threshold drift observed", observed));
   }

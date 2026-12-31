@@ -155,7 +155,7 @@ enum class JobState : uint8_t {
   SINGLE_SHOT_WAIT_CONVERSION,  ///< Bus-silent wait before the next OS readiness read.
   SINGLE_SHOT_POLL_READY,       ///< Next instruction reads CONFIG OS/ready bit.
   SINGLE_SHOT_READ_CONVERSION,  ///< Next instruction reads the conversion register.
-  APPLY_WRITE_LOW_THRESHOLD,    ///< Next instruction writes the low threshold.
+  APPLY_WRITE_LOW_THRESHOLD,    ///< Next instruction writes the low threshold, or first CONFIG with a running comparator off.
   APPLY_WRITE_HIGH_THRESHOLD,   ///< Next instruction writes the high threshold.
   APPLY_WRITE_CONFIG,           ///< Next instruction writes the CONFIG register.
   APPLY_VERIFY_LOW_THRESHOLD,   ///< Next instruction verifies the low threshold.
@@ -260,9 +260,9 @@ struct SettingsSnapshot {
 ///
 /// | Call | Writes | Undo |
 /// | --- | --- | --- |
-/// | begin() | Stops a running conversion, then thresholds and CONFIG | begin() with other settings |
-/// | recover() | Stops a running conversion, then the desired thresholds and CONFIG | Not needed, it restores |
-/// | shutdown() | CONFIG with single-shot idle | setMode() or an apply |
+/// | begin() | Stops a running conversion or comparator, then thresholds and CONFIG | begin() with other settings |
+/// | recover() | Stops a running conversion or comparator, then the desired thresholds and CONFIG | Not needed, it restores |
+/// | shutdown() | CONFIG with single-shot idle, and the comparator off if its thresholds are not proven | setMode() or an apply |
 /// | poll(), service(), tick() | The writes of the active operation, listed at its start call | See the start call |
 /// | pollSingleShot(), pollApplyConfig() | As poll() for their own operation | See the start call |
 /// | startInitialize(), startRecover() | Later by poll(): as begin() and recover() | As begin() |
@@ -300,8 +300,10 @@ public:
   /// If conversion state is uncertain or the probe shows continuous mode or OS
   /// busy, poll() first requests single-shot idle, waits the conservative 8-SPS
   /// interval (140 ms), and verifies CONFIG and OS before replaying the profile.
-  /// Budget seven callbacks without that preflight, otherwise eight plus
-  /// idle-readiness polls and the wait.
+  /// Budget seven callbacks without that preflight, or eight when the probe shows
+  /// an enabled comparator: it is switched off before the first threshold write,
+  /// so that it never runs with one old and one new threshold. With the preflight
+  /// budget eight plus idle-readiness polls and the wait.
   /// @param nowMs Current owner monotonic time.
   /// @param deadlineMs Absolute wrap-safe deadline in the same time domain;
   ///        it must be in the future by no more than INT32_MAX milliseconds.
@@ -318,7 +320,8 @@ public:
   /// Tracked continuous or uncertain conversion state adds a probe and, when
   /// hardware is active or uncertainty persists, the idle preflight described
   /// by startInitialize().
-  /// Budget six callbacks normally, or up to eight plus idle-readiness polls.
+  /// Budget six callbacks normally, seven when the comparator is on (see
+  /// startInitialize()), or up to eight plus idle-readiness polls.
   /// @param profile Candidate profile using the currently bound address.
   /// @param nowMs Current owner monotonic time.
   /// @param deadlineMs Absolute wrap-safe deadline in the same time domain.
@@ -361,6 +364,8 @@ public:
   /// proves the device is no longer converting. The deadline must cover that
   /// interval, all planned callbacks, readiness retries, and owner scheduling.
   /// Unknown or dirty configuration uses the conservative 8-SPS idle bound.
+  /// The comparator is switched off when its thresholds are not proven; a later
+  /// recovery restores it.
   /// @param nowMs Current owner monotonic time.
   /// @param deadlineMs Absolute wrap-safe deadline in the same time domain.
   /// @param[out] token Nonzero operation identity on acceptance.
@@ -415,7 +420,8 @@ public:
 
   /// Compatibility synchronous initialization facade.
   ///
-  /// Performs seven callbacks when hardware is initially idle. Active hardware
+  /// Performs seven callbacks when hardware is initially idle, eight when the
+  /// chip still has an enabled comparator. Active hardware
   /// adds a single-shot idle write, a conservative 140-ms wait, and CONFIG/OS
   /// readiness reads: eight callbacks plus idle-readiness polls in total.
   /// ADS1115 has no ID register; this proves address reachability and profile
@@ -518,7 +524,8 @@ public:
   /// Replay and verify the desired profile using tracked I2C in any health state.
   /// Requires a valid binding and can recover failed initialization. Successful
   /// typed setters and writeConfig() update this profile; raw writes do not.
-  /// Uses seven callbacks normally. Active or uncertain conversion state needs
+  /// Uses seven callbacks normally, eight with an enabled comparator. Active or
+  /// uncertain conversion state needs
   /// eight plus bounded idle-readiness polls and a conservative 140-ms wait
   /// before profile replay, even if an initial OS read reports idle.
   /// Config::nowMs is needed for timed waits; its absence returns INVALID_CONFIG
@@ -625,6 +632,8 @@ public:
   /// @return IN_PROGRESS when started; NOT_INITIALIZED before initialization;
   /// UNSUPPORTED_OPERATION in continuous mode; BUSY for an active job/conversion;
   /// or the transport failure with its detail. Ambiguous writes require recovery.
+  /// CONFIG_UNKNOWN without I2C when the cached comparator is on and its
+  /// thresholds are not proven, see setThresholds().
   Status startConversion();
 
   /// Select the mux and start one single-shot conversion in one CONFIG write.
@@ -634,6 +643,7 @@ public:
   /// INVALID_PARAM for an invalid mux; UNSUPPORTED_OPERATION in continuous mode;
   /// BUSY for an active job/conversion; or the transport failure with its detail.
   /// An ambiguous write can require recovery even though the cached mux is restored.
+  /// CONFIG_UNKNOWN as for startConversion().
   Status startConversion(Mux mux);
 
   /// Compatibility wrapper around readConversionReady(). Returns false when the
@@ -797,8 +807,9 @@ public:
   /// Normal continuous or uncertain conversion state is reconciled by the idle
   /// preflight of startApplyProfile(); a tracked direct single-shot conversion
   /// is rejected with BUSY.
-  /// The job writes low threshold, high threshold, CONFIG, then always reads
-  /// back all three registers before committing the applied profile.
+  /// The job writes both thresholds and reads them back, then writes CONFIG and
+  /// reads it back before committing the applied profile. A comparator that is
+  /// on is switched off first, which takes one more CONFIG write.
   /// A terminal poll result remains pending; call takeResult(result.token, ...)
   /// before starting another operation.
   /// @return Err::IN_PROGRESS when scheduled; INVALID_CONFIG when the legacy
@@ -895,7 +906,7 @@ public:
   /// @param config Raw 16-bit CONFIG value. PGA aliases 110b and 111b map to Gain::FSR_0_256V.
   /// @return Status::Ok() when the register is written and cache is updated.
   /// INVALID_CONFIG without I2C when the queue would be enabled with unusable
-  /// retained thresholds.
+  /// retained thresholds, CONFIG_UNKNOWN when these are not proven.
   Status writeConfig(uint16_t config);
 
   /// @}
@@ -957,9 +968,15 @@ public:
   /// that. If the second write fails after the first reached hardware,
   /// hardwareConfigDirty() is set with the original error.
   /// The write order depends on the cached pair, so a running comparator never
-  /// sees HI at or below LO between the writes. One transition has no such order:
-  /// from the conversion-ready pattern to low < 0 with high from 0 to the old low
-  /// threshold. Call disableComparator() first there.
+  /// sees HI at or below LO between the writes. While it runs, two changes are
+  /// refused without I2C: with INVALID_CONFIG from the conversion-ready pattern to
+  /// low < 0 with high from 0 to the old low threshold, which has no such order,
+  /// and with CONFIG_UNKNOWN when the thresholds are not proven. That is after a
+  /// failed or raw threshold write, observed drift, invalidateDeviceState(),
+  /// generalCallReset() or an apply that ended early. Until a recovery, an apply or
+  /// a complete setThresholds(), every typed write with an enabled comparator then
+  /// answers CONFIG_UNKNOWN. disableComparator() always works and allows new
+  /// thresholds in any order.
   /// Transaction count: two threshold writes.
   /// @param low Low threshold raw code.
   /// @param high High threshold raw code.
@@ -1018,7 +1035,8 @@ public:
   /// Transaction count: one CONFIG write.
   /// @param queue Comparator assertion queue depth.
   /// @return Status::Ok() when CONFIG was written; INVALID_CONFIG without I2C
-  /// when the retained thresholds do not allow an enabled queue.
+  /// when the retained thresholds do not allow an enabled queue; CONFIG_UNKNOWN
+  /// without I2C when they are not proven, see setThresholds().
   Status setComparatorQueue(ComparatorQueue queue);
   /// @return Cached comparator queue setting.
   ComparatorQueue getComparatorQueue() const { return _config.compQueue; }
@@ -1035,7 +1053,8 @@ public:
   /// ALERT/RDY is open-drain and requires a pull-up. Conversion-ready pulses can
   /// be short; continuous-mode pulses are approximately 8 us per the datasheet
   /// caveat. Use external edge capture when individual pulses matter.
-  /// Performs a full verified apply: six callbacks normally, or up to eight plus
+  /// Performs a full verified apply: six callbacks normally, seven when the
+  /// comparator is already on, or up to eight plus
   /// idle-readiness polls and the conservative 140-ms wait when reconciling active
   /// hardware. Success commits the desired profile with VERIFIED trust.
   /// The longest time is that of begin().
@@ -1094,7 +1113,9 @@ private:
   Status _probeRaw();
   Status _applyCachedConfigSynchronously();
   Status _runCompatibilityOperation(OperationToken token);
+  Status _checkComparatorUse(ComparatorQueue queue) const;
   Status _writeConfigOnly(uint32_t previousPeriodMs = 0);
+  void _loseDeviceState(const Status& cause);
   void _requireConversionReconciliation();
   void _replaceHardwareConfigDirty(const Status& st);
   void _markHardwareConfigDirtyIfClean(const Status& st);
@@ -1139,6 +1160,8 @@ private:
   bool _hardwareConfigDirty = false;
   Status _hardwareConfigDirtyError = Status::Ok();
   uint8_t _hardwareConfigDirtyAddress = kInvalidDirtyAddress;
+  bool _thresholdsTrusted = false;  // The chip holds the cached threshold pair.
+  bool _comparatorMayRun = true;    // No CONFIG word proves a disabled queue.
   ConfigurationState _configurationState = ConfigurationState::UNBOUND;
   ConfigurationState _configurationStateBeforeOperation = ConfigurationState::UNBOUND;
   uint32_t _configGeneration = 0;

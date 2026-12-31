@@ -63,7 +63,13 @@ struct FakeBus {
   uint32_t alertReads = 0;
   uint8_t alertAnswer = 0;
   uint32_t lastAlertTimeoutMs = 0;
+  uint32_t unusableComparatorStates = 0;  // Queue on with a pair that is not legal.
+  uint32_t transfers = 0;
+  uint32_t faultOnTransfer = 0;
+  uint8_t faultKind = 0;  // See TransferFault.
 };
+
+enum TransferFault : uint8_t { NO_FAULT, ADDRESS_NACK, TIMEOUT_LOST, TIMEOUT_APPLIED, WRONG_DATA };
 
 static_assert(!std::is_copy_constructible<ADS1115::ADS1115>::value,
               "ADS1115 driver instances must not be copy constructible");
@@ -154,10 +160,19 @@ void applyFakeConfigWrite(FakeBus& bus, uint16_t value) {
   }
 }
 
+bool comparatorIsUsable(const FakeBus& bus) {
+  const int16_t low = static_cast<int16_t>(bus.reg[cmd::REG_LO_THRESH]);
+  const int16_t high = static_cast<int16_t>(bus.reg[cmd::REG_HI_THRESH]);
+  return (bus.reg[cmd::REG_CONFIG] & 0x0003U) == 0x0003U || high > low ||
+         (low >= 0 && high < 0);
+}
+
 Status fakeWrite(uint8_t address, const uint8_t* data, size_t len, uint32_t timeoutMs,
                  void* user) {
   FakeBus* bus = static_cast<FakeBus*>(user);
   bus->writeCalls++;
+  const uint8_t fault =
+      ++bus->transfers == bus->faultOnTransfer ? bus->faultKind : uint8_t{NO_FAULT};
   bus->lastWriteAddress = address;
   bus->lastWriteTimeoutMs = timeoutMs;
   bus->nowMs += bus->writeAdvanceMs;
@@ -192,6 +207,15 @@ Status fakeWrite(uint8_t address, const uint8_t* data, size_t len, uint32_t time
   if (!bus->writeStatus.ok() && !bus->applyFailedWrite) {
     return bus->writeStatus;
   }
+  if (fault == ADDRESS_NACK) {
+    return Status::Error(Err::I2C_NACK_ADDR, "no device", -31);
+  }
+  if (fault == TIMEOUT_LOST) {
+    return Status::Error(Err::I2C_TIMEOUT, "lost write", -32);
+  }
+  if (fault == WRONG_DATA && data[0] != cmd::REG_CONFIG) {
+    return Status::Ok();  // Acknowledged, but the register keeps its old value.
+  }
   bus->lastWriteReg = data[0];
   bus->lastWriteValue = (static_cast<uint16_t>(data[1]) << 8) | data[2];
   if (bus->modelConversionState && bus->lastWriteReg == cmd::REG_CONFIG) {
@@ -209,6 +233,12 @@ Status fakeWrite(uint8_t address, const uint8_t* data, size_t len, uint32_t time
     bus->tracedHigh[bus->tracedPairs] = static_cast<int16_t>(bus->reg[cmd::REG_HI_THRESH]);
     bus->tracedPairs++;
   }
+  if (!comparatorIsUsable(*bus)) {
+    bus->unusableComparatorStates++;
+  }
+  if (fault == TIMEOUT_APPLIED) {
+    return Status::Error(Err::I2C_TIMEOUT, "applied write", -33);
+  }
   return failThisWrite ? bus->failWriteStatus : bus->writeStatus;
 }
 
@@ -216,6 +246,8 @@ Status fakeWriteRead(uint8_t address, const uint8_t* txData, size_t txLen, uint8
                      size_t rxLen, uint32_t timeoutMs, void* user) {
   FakeBus* bus = static_cast<FakeBus*>(user);
   bus->readCalls++;
+  const uint8_t fault =
+      ++bus->transfers == bus->faultOnTransfer ? bus->faultKind : uint8_t{NO_FAULT};
   bus->lastReadAddress = address;
   bus->lastReadTimeoutMs = timeoutMs;
   bus->nowMs += bus->readAdvanceMs;
@@ -234,9 +266,16 @@ Status fakeWriteRead(uint8_t address, const uint8_t* txData, size_t txLen, uint8
   if (txData[0] >= 4) {
     return Status::Error(Err::INVALID_PARAM, "invalid fake register");
   }
+  if (fault == ADDRESS_NACK || fault == TIMEOUT_LOST || fault == TIMEOUT_APPLIED) {
+    return Status::Error(fault == ADDRESS_NACK ? Err::I2C_NACK_ADDR : Err::I2C_TIMEOUT,
+                         "failed read", -34);
+  }
   updateFakeConversionState(*bus);
   uint8_t reg = txData[0];
   uint16_t value = bus->reg[reg];
+  if (fault == WRONG_DATA) {
+    value ^= 0x0020U;
+  }
   value = static_cast<uint16_t>((value | bus->readOrMask[reg]) ^ bus->readXorMask[reg]);
   if (txData[0] == cmd::REG_CONFIG) {
     value = static_cast<uint16_t>((value | bus->configReadOrMask) ^ bus->configReadXorMask);
@@ -1076,7 +1115,8 @@ void test_begin_strict_readback_transport_failure_after_writes_preserves_dirty_d
     TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::I2C_TIMEOUT),
                             static_cast<uint8_t>(st.code));
     TEST_ASSERT_EQUAL_INT32(-54, st.detail);
-    TEST_ASSERT_EQUAL_UINT32(3u, bus.writeCalls);
+    // CONFIG follows only after both thresholds were read back.
+    TEST_ASSERT_EQUAL_UINT32(failCall == 4U ? 3u : 2u, bus.writeCalls);
     TEST_ASSERT_FALSE(dev.isInitialized());
     TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(DriverState::UNINIT),
                             static_cast<uint8_t>(dev.state()));
@@ -2828,7 +2868,7 @@ void test_poll_apply_config_continuous_mode_finishes_with_continuous_timing_stat
   poll = dev.pollApplyConfig(bus.nowMs, 3);
   TEST_ASSERT_FALSE(poll.done);
   TEST_ASSERT_EQUAL_UINT8(3u, poll.instructionsUsed);
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(JobState::APPLY_WRITE_CONFIG),
+  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(JobState::APPLY_VERIFY_LOW_THRESHOLD),
                           static_cast<uint8_t>(poll.state));
   TEST_ASSERT_FALSE(bus.modeledConversionActive);
 
@@ -2874,7 +2914,7 @@ void test_poll_apply_config_budget_and_strict_readback() {
   PollResult poll = dev.pollApplyConfig(bus.nowMs, 2);
   TEST_ASSERT_FALSE(poll.done);
   TEST_ASSERT_EQUAL_UINT8(2u, poll.instructionsUsed);
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(JobState::APPLY_WRITE_CONFIG),
+  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(JobState::APPLY_VERIFY_LOW_THRESHOLD),
                           static_cast<uint8_t>(poll.state));
   TEST_ASSERT_EQUAL_UINT32(2u, bus.writeCalls);
   TEST_ASSERT_EQUAL_UINT32(0u, bus.readCalls);
@@ -2920,10 +2960,10 @@ void test_poll_apply_config_zero_budget_and_large_budget_clamp() {
   PollResult poll = dev.pollApplyConfig(bus.nowMs, 255);
   TEST_ASSERT_FALSE(poll.done);
   TEST_ASSERT_EQUAL_UINT8(3u, poll.instructionsUsed);
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(JobState::APPLY_VERIFY_LOW_THRESHOLD),
+  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(JobState::APPLY_VERIFY_HIGH_THRESHOLD),
                           static_cast<uint8_t>(poll.state));
-  TEST_ASSERT_EQUAL_UINT32(3u, bus.writeCalls);
-  TEST_ASSERT_EQUAL_UINT32(0u, bus.readCalls);
+  TEST_ASSERT_EQUAL_UINT32(2u, bus.writeCalls);
+  TEST_ASSERT_EQUAL_UINT32(1u, bus.readCalls);
 
   poll = dev.pollApplyConfig(bus.nowMs, 255);
   TEST_ASSERT_TRUE(poll.done);
@@ -3409,9 +3449,9 @@ void test_poll_apply_config_readback_mismatch_keeps_dirty_and_preserves_status()
   bus.readXorMask[cmd::REG_LO_THRESH] = 0x0001;
 
   TEST_ASSERT_TRUE(dev.startApplyConfigJob().inProgress());
-  PollResult poll = dev.pollApplyConfig(bus.nowMs, 3);
+  PollResult poll = dev.pollApplyConfig(bus.nowMs, 2);
   TEST_ASSERT_FALSE(poll.done);
-  TEST_ASSERT_EQUAL_UINT8(3u, poll.instructionsUsed);
+  TEST_ASSERT_EQUAL_UINT8(2u, poll.instructionsUsed);
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(JobState::APPLY_VERIFY_LOW_THRESHOLD),
                           static_cast<uint8_t>(poll.state));
 
@@ -7705,6 +7745,7 @@ void test_unverified_continuous_apply_reconciles_after_cancel_and_deadline() {
                                  OperationKind::RECOVER};
   const JobState pending[] = {JobState::APPLY_VERIFY_LOW_THRESHOLD,
                               JobState::APPLY_VERIFY_HIGH_THRESHOLD,
+                              JobState::APPLY_WRITE_CONFIG,
                               JobState::APPLY_VERIFY_CONFIG};
   DeviceProfile continuous = makeDeviceProfile();
   continuous.mode = Mode::CONTINUOUS;
@@ -7729,6 +7770,24 @@ void test_unverified_continuous_apply_reconciles_after_cancel_and_deadline() {
         const uint32_t writes = bus.writeCalls;
         const uint32_t reads = bus.readCalls;
         const Err reason = cancel != 0U ? Err::CANCELLED : Err::TIMEOUT;
+        if (stop != JobState::APPLY_VERIFY_CONFIG) {
+          // Before that write the ADC is still idle, so the end comes at once.
+          if (cancel != 0U) {
+            TEST_ASSERT_EQUAL_UINT8(
+                static_cast<uint8_t>(CancelDisposition::CANCELLED_AFTER_EFFECT),
+                static_cast<uint8_t>(dev.cancelActiveOperation()));
+          }
+          TEST_ASSERT_TRUE(dev.poll(700U, 3U).done);
+          OperationResult early;
+          TEST_ASSERT_TRUE(dev.takeResult(token, early).ok());
+          TEST_ASSERT_TRUE(early.status.is(reason));
+          TEST_ASSERT_TRUE(early.hardwareStateUncertain);
+          assertDirtyDiagnostic(dev, reason, 0);
+          assertNoIoSince(bus, writes, reads);
+          TEST_ASSERT_EQUAL_HEX16(cmd::MODE_SINGLE_SHOT,
+                                  bus.reg[cmd::REG_CONFIG] & cmd::MASK_MODE);
+          continue;
+        }
         if (cancel != 0U) {
           TEST_ASSERT_EQUAL_UINT8(
               static_cast<uint8_t>(CancelDisposition::RECONCILIATION_REQUIRED),
@@ -7798,7 +7857,7 @@ void test_apply_readback_that_shows_conversion_blocks_a_direct_start() {
     TEST_ASSERT_TRUE(dev.startApplyProfile(makeDeviceProfile(), 300U, 1300U, token).inProgress());
     TEST_ASSERT_FALSE(dev.poll(300U, 3U).done);
     if (!c.converting) {
-      TEST_ASSERT_EQUAL_UINT32(3U, bus.writeCalls);
+      assertNoIoSince(bus, 2U, 1U);
       TEST_ASSERT_TRUE(dev.poll(300U, 3U).done);
       continue;
     }
@@ -7835,7 +7894,7 @@ void test_apply_readback_transport_failure_is_no_conversion_evidence() {
   resetIoCounters(bus);
   TEST_ASSERT_TRUE(dev.startApplyProfile(makeDeviceProfile(), 300U, 1300U, token).inProgress());
   TEST_ASSERT_FALSE(dev.poll(300U, 3U).done);
-  assertNoIoSince(bus, 3U, 0U);
+  assertNoIoSince(bus, 2U, 1U);
 }
 
 // M1#10: Wire result 2 does not prove the address phase.
@@ -8953,9 +9012,11 @@ void test_first_write_nack_keeps_trust() {
   TEST_ASSERT_TRUE(dev.startRead(ChannelRequest{}, 300U, 900U, token).inProgress());
 }
 
-// M2#10: the limit after one, two and three good writes of an apply.
+// M2#10: the limit after one, two and three good writes of an apply. Both
+// threshold readbacks come before the third one.
 void test_apply_deadline_after_each_write_leaves_unknown_state() {
   for (uint8_t good = 1; good <= 3U; ++good) {
+    const uint8_t reads = good == 3U ? 2U : 0U;
     FakeBus bus;
     ADS1115::ADS1115 dev;
     (void)initializeOwnerSafe(dev, bus, makeDeviceProfile());
@@ -8963,11 +9024,13 @@ void test_apply_deadline_after_each_write_leaves_unknown_state() {
     resetIoCounters(bus);
     OperationToken token;
     TEST_ASSERT_TRUE(dev.startApplyProfile(makeDeviceProfile(), 200U, 300U, token).inProgress());
-    TEST_ASSERT_FALSE(dev.poll(200U, good).done);
+    for (uint8_t i = 0; i < good + reads; ++i) {
+      TEST_ASSERT_FALSE(dev.poll(200U, 1U).done);
+    }
     const PollResult late = dev.poll(300U, 3U);
     TEST_ASSERT_TRUE(late.done);
     TEST_ASSERT_TRUE(late.status.is(Err::TIMEOUT));
-    assertNoIoSince(bus, good, 0U);
+    assertNoIoSince(bus, good, reads);
     OperationResult result;
     TEST_ASSERT_TRUE(dev.takeResult(token, result).ok());
     TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(OperationState::TIMED_OUT),
@@ -9000,9 +9063,9 @@ void test_failed_verification_of_a_continuous_apply_needs_an_idle_preflight() {
       }
       OperationToken token;
       TEST_ASSERT_TRUE(dev.startApplyProfile(candidate, 200U, 900U, token).inProgress());
-      TEST_ASSERT_FALSE(dev.poll(200U, 3U).done);
-      TEST_ASSERT_TRUE(dev.poll(200U, 3U).done);
-      assertNoIoSince(bus, 3U, read);
+      while (!dev.poll(200U, 1U).done) {
+      }
+      assertNoIoSince(bus, read == 3U ? 3U : 2U, read);
       OperationResult result;
       TEST_ASSERT_TRUE(dev.takeResult(token, result).ok());
       TEST_ASSERT_TRUE(result.status.is(mismatch != 0U ? Err::READBACK_MISMATCH : Err::I2C_BUS));
@@ -9014,8 +9077,17 @@ void test_failed_verification_of_a_continuous_apply_needs_an_idle_preflight() {
       TEST_ASSERT_EQUAL_UINT32(before.generation, after.generation);
       assertDeviceProfilesEqual(before.profile, after.profile);
 
-      // Even a chip that now looks idle is stopped and given its 140 ms.
       resetIoCounters(bus);
+      if (read < 3U) {
+        // The continuous CONFIG was never sent, so the ADC is still idle.
+        TEST_ASSERT_EQUAL_HEX16(0xC583U, bus.reg[cmd::REG_CONFIG]);
+        TEST_ASSERT_TRUE(dev.startRecover(300U, 1300U, token).inProgress());
+        while (!dev.poll(300U, 3U).done) {
+        }
+        assertNoIoSince(bus, 3U, 4U);
+        continue;
+      }
+      // Even a chip that now looks idle is stopped and given its 140 ms.
       bus.reg[cmd::REG_CONFIG] = 0x8583U;
       TEST_ASSERT_TRUE(dev.startConversion().is(Err::BUSY));
       TEST_ASSERT_TRUE(dev.startRecover(300U, 1300U, token).inProgress());
@@ -10019,6 +10091,422 @@ void test_continuous_read_raw_without_a_clock_hook() {
   TEST_ASSERT_TRUE(dev.readRaw(raw).ok());
 }
 
+struct ComparatorCase { int16_t low, high; ComparatorQueue queue; };
+
+static DeviceProfile comparatorProfile(const ComparatorCase& c, Mode mode = Mode::SINGLE_SHOT) {
+  DeviceProfile profile = makeDeviceProfile();
+  profile.mode = mode;
+  profile.comparator.lowThreshold = c.low;
+  profile.comparator.highThreshold = c.high;
+  profile.comparator.queue = c.queue;
+  profile.comparator.use = c.queue == ComparatorQueue::DISABLE ? ComparatorUse::OFF
+                           : c.high < 0 && c.low >= 0          ? ComparatorUse::CONVERSION_READY
+                                                               : ComparatorUse::THRESHOLD;
+  return profile;
+}
+
+static OperationResult finishOwner(ADS1115::ADS1115& dev, FakeBus& bus, OperationToken token) {
+  while (!dev.poll(bus.nowMs, 1U).done) {
+    bus.nowMs += 10U;
+  }
+  OperationResult result;
+  TEST_ASSERT_TRUE(dev.takeResult(token, result).ok());
+  return result;
+}
+
+static void initializeComparator(ADS1115::ADS1115& dev, FakeBus& bus, const ComparatorCase& c,
+                                 Mode mode = Mode::SINGLE_SHOT) {
+  bus.modelConversionState = true;
+  TEST_ASSERT_TRUE(dev.bind(makeDriverConfig(bus), comparatorProfile(c, mode)).ok());
+  OperationToken token;
+  TEST_ASSERT_TRUE(dev.startInitialize(bus.nowMs, bus.nowMs + 1000U, token).inProgress());
+  TEST_ASSERT_TRUE(finishOwner(dev, bus, token).status.ok());
+  resetIoCounters(bus);
+}
+
+// Datasheet 8.1.4: the comparator needs HI above LO. One old and one new
+// threshold can break that, so a running comparator goes off before the first.
+void test_apply_switches_a_running_comparator_off_before_the_thresholds() {
+  const ComparatorCase on1 = {0, 100, ComparatorQueue::ASSERT_1};
+  const ComparatorCase on2 = {200, 300, ComparatorQueue::ASSERT_1};
+  const ComparatorCase off = {0, 100, ComparatorQueue::DISABLE};
+  const ComparatorCase* const pairs[][2] = {{&on1, &on2}, {&on2, &on1}, {&on1, &off},
+                                            {&off, &on2}, {&off, &off}};
+  for (const auto& pair : pairs) {
+    const bool wasOn = pair[0]->queue != ComparatorQueue::DISABLE;
+    FakeBus bus;
+    ADS1115::ADS1115 dev;
+    initializeComparator(dev, bus, *pair[0]);
+    OperationToken token;
+    TEST_ASSERT_TRUE(dev.startApplyProfile(comparatorProfile(*pair[1]), bus.nowMs,
+                                           bus.nowMs + 100U, token).inProgress());
+    TEST_ASSERT_FALSE(dev.poll(bus.nowMs, 1U).done);
+    TEST_ASSERT_EQUAL_UINT8(wasOn ? cmd::REG_CONFIG : cmd::REG_LO_THRESH, bus.lastWriteReg);
+    if (wasOn) {
+      TEST_ASSERT_EQUAL_HEX16(0xC583U, bus.reg[cmd::REG_CONFIG]);
+    }
+    TEST_ASSERT_TRUE(finishOwner(dev, bus, token).status.ok());
+    TEST_ASSERT_EQUAL_UINT32(0U, bus.unusableComparatorStates);
+    // One more transfer, and only when the output was on.
+    assertNoIoSince(bus, wasOn ? 4U : 3U, 3U);
+    TEST_ASSERT_EQUAL_INT16(pair[1]->low, static_cast<int16_t>(bus.reg[cmd::REG_LO_THRESH]));
+    TEST_ASSERT_EQUAL_INT16(pair[1]->high, static_cast<int16_t>(bus.reg[cmd::REG_HI_THRESH]));
+    TEST_ASSERT_EQUAL_HEX16(static_cast<uint16_t>(pair[1]->queue),
+                            bus.reg[cmd::REG_CONFIG] & cmd::MASK_COMP_QUE);
+    assertTrust(dev, ConfigurationState::VERIFIED);
+  }
+}
+
+// That first word must not start the continuous mode of the new profile either.
+void test_switching_the_comparator_off_does_not_start_conversions() {
+  FakeBus bus;
+  ADS1115::ADS1115 dev;
+  initializeComparator(dev, bus, {0, 100, ComparatorQueue::ASSERT_1});
+  OperationToken token;
+  TEST_ASSERT_TRUE(dev.startApplyProfile(
+      comparatorProfile({200, 300, ComparatorQueue::ASSERT_1}, Mode::CONTINUOUS), bus.nowMs,
+      bus.nowMs + 100U, token).inProgress());
+  for (uint8_t transfer = 1U; transfer <= 5U; ++transfer) {
+    TEST_ASSERT_FALSE(dev.poll(bus.nowMs, 1U).done);
+    TEST_ASSERT_FALSE(bus.modeledConversionActive);
+  }
+  TEST_ASSERT_FALSE(dev.poll(bus.nowMs, 1U).done);
+  TEST_ASSERT_TRUE(bus.modeledConversionActive);
+}
+
+// The stop word of the idle preflight must not turn the new comparator on.
+void test_idle_preflight_keeps_the_comparator_off() {
+  FakeBus bus;
+  ADS1115::ADS1115 dev;
+  initializeComparator(dev, bus, {20, 10, ComparatorQueue::DISABLE}, Mode::CONTINUOUS);
+  const DeviceProfile next =
+      comparatorProfile({1, 2, ComparatorQueue::ASSERT_1}, Mode::CONTINUOUS);
+  OperationToken token;
+  TEST_ASSERT_TRUE(dev.startApplyProfile(next, bus.nowMs, bus.nowMs + 500U, token).inProgress());
+  TEST_ASSERT_FALSE(dev.poll(bus.nowMs, 2U).done);
+  assertNoIoSince(bus, 1U, 1U);
+  TEST_ASSERT_EQUAL_HEX16(0x0003U, bus.lastWriteValue & cmd::MASK_COMP_QUE);
+  (void)dev.cancelActiveOperation();
+  TEST_ASSERT_TRUE(finishOwner(dev, bus, token).status.is(Err::CANCELLED));
+  TEST_ASSERT_EQUAL_UINT32(0U, bus.unusableComparatorStates);
+
+  TEST_ASSERT_TRUE(dev.startApplyProfile(next, bus.nowMs, bus.nowMs + 500U, token).inProgress());
+  TEST_ASSERT_TRUE(finishOwner(dev, bus, token).status.ok());
+  TEST_ASSERT_EQUAL_HEX16(0x0000U, bus.reg[cmd::REG_CONFIG] & cmd::MASK_COMP_QUE);
+  TEST_ASSERT_EQUAL_UINT32(0U, bus.unusableComparatorStates);
+}
+
+// The comparator starts only after both thresholds were read back.
+void test_apply_with_a_wrong_threshold_readback_leaves_the_comparator_off() {
+  for (uint32_t lost = 1U; lost <= 2U; ++lost) {
+    FakeBus bus;
+    ADS1115::ADS1115 dev;
+    initializeComparator(dev, bus, {400, 500, ComparatorQueue::DISABLE});
+    bus.faultKind = WRONG_DATA;
+    bus.faultOnTransfer = bus.transfers + lost;
+    OperationToken token;
+    TEST_ASSERT_TRUE(dev.startApplyProfile(
+        comparatorProfile({450, 460, ComparatorQueue::ASSERT_1}), bus.nowMs, bus.nowMs + 100U,
+        token).inProgress());
+    TEST_ASSERT_TRUE(finishOwner(dev, bus, token).status.is(Err::READBACK_MISMATCH));
+    assertNoIoSince(bus, 2U, lost);
+    TEST_ASSERT_EQUAL_HEX16(0x0003U, bus.reg[cmd::REG_CONFIG] & cmd::MASK_COMP_QUE);
+  }
+}
+
+// After an ambiguous threshold write the cached pair cannot give a safe order.
+void test_threshold_update_after_an_ambiguous_one_needs_a_known_pair() {
+  for (uint8_t applied = 0; applied < 2U; ++applied) {
+    for (uint32_t failed = 1U; failed <= 2U; ++failed) {
+      FakeBus bus;
+      ADS1115::ADS1115 dev;
+      beginWithThresholds(dev, bus, 0, 100, ComparatorQueue::ASSERT_1);
+      bus.failWriteOnCall = failed;
+      bus.applyFailedWrite = applied != 0U;
+      bus.failWriteStatus = Status::Error(Err::I2C_TIMEOUT, "threshold", -77);
+      TEST_ASSERT_TRUE(dev.setThresholds(0, 20).is(Err::I2C_TIMEOUT));
+      const uint32_t writes = bus.writeCalls;
+      TEST_ASSERT_TRUE(dev.setThresholds(50, 60).is(Err::CONFIG_UNKNOWN));
+      assertNoIoSince(bus, writes, 0U);
+      TEST_ASSERT_EQUAL_INT16(0, dev.getConfig().compThresholdLow);
+      TEST_ASSERT_EQUAL_INT16(100, dev.getConfig().compThresholdHigh);
+      assertDirtyDiagnostic(dev, Err::I2C_TIMEOUT, -77);
+
+      if (failed == 1U) {
+        // Disabling always works, and with the output off the order is free.
+        TEST_ASSERT_TRUE(dev.disableComparator().ok());
+        TEST_ASSERT_TRUE(dev.setComparatorQueue(ComparatorQueue::ASSERT_1).is(Err::CONFIG_UNKNOWN));
+        TEST_ASSERT_TRUE(dev.setThresholds(50, 60).ok());
+        TEST_ASSERT_TRUE(dev.setComparatorQueue(ComparatorQueue::ASSERT_1).ok());
+      } else {
+        TEST_ASSERT_TRUE(dev.recover().ok());
+        TEST_ASSERT_TRUE(dev.setThresholds(50, 60).ok());
+      }
+      TEST_ASSERT_EQUAL_INT16(50, static_cast<int16_t>(bus.reg[cmd::REG_LO_THRESH]));
+      TEST_ASSERT_EQUAL_INT16(60, static_cast<int16_t>(bus.reg[cmd::REG_HI_THRESH]));
+      TEST_ASSERT_EQUAL_HEX16(0x0000U, bus.reg[cmd::REG_CONFIG] & cmd::MASK_COMP_QUE);
+      TEST_ASSERT_EQUAL_UINT32(0U, bus.unusableComparatorStates);
+    }
+  }
+}
+
+// An address NACK changed nothing, so the pair stays known.
+void test_threshold_update_after_an_address_nack_is_possible() {
+  FakeBus bus;
+  ADS1115::ADS1115 dev;
+  beginWithThresholds(dev, bus, 0, 100, ComparatorQueue::ASSERT_1);
+  bus.failWriteOnCall = 1U;
+  bus.failWriteStatus = Status::Error(Err::I2C_NACK_ADDR, "threshold", -78);
+  TEST_ASSERT_TRUE(dev.setThresholds(0, 20).is(Err::I2C_NACK_ADDR));
+  TEST_ASSERT_TRUE(dev.setThresholds(50, 60).ok());
+  TEST_ASSERT_EQUAL_UINT32(0U, bus.unusableComparatorStates);
+}
+
+// From the conversion-ready pattern some pairs have no safe write order.
+void test_threshold_update_without_a_safe_order_is_refused_while_running() {
+  const int16_t cases[][4] = {{0, -32768, -5, 0}, {32767, -32768, -100, 100},
+                              {100, -50, -20, 100}};
+  for (const auto& c : cases) {
+    FakeBus bus;
+    ADS1115::ADS1115 dev;
+    beginWithThresholds(dev, bus, c[0], c[1], ComparatorQueue::ASSERT_1);
+    TEST_ASSERT_TRUE(dev.setThresholds(c[2], c[3]).is(Err::INVALID_CONFIG));
+    assertNoIoSince(bus, 0U, 0U);
+    assertTrust(dev, ConfigurationState::VERIFIED);
+    TEST_ASSERT_TRUE(dev.disableComparator().ok());
+    TEST_ASSERT_TRUE(dev.setThresholds(c[2], c[3]).ok());
+    TEST_ASSERT_TRUE(dev.setComparatorQueue(ComparatorQueue::ASSERT_1).ok());
+    TEST_ASSERT_EQUAL_UINT32(0U, bus.unusableComparatorStates);
+  }
+}
+
+// A cancelled replay leaves one new threshold: 200/100 with the cache at 0/100.
+void test_partly_applied_thresholds_refuse_every_comparator_start() {
+  for (uint8_t wasOn = 0; wasOn < 2U; ++wasOn) {
+    for (uint8_t call = 0; call < 9U; ++call) {
+      FakeBus bus;
+      ADS1115::ADS1115 dev;
+      const ComparatorQueue oldQueue =
+          wasOn != 0U ? ComparatorQueue::ASSERT_2 : ComparatorQueue::DISABLE;
+      initializeComparator(dev, bus, {0, 100, oldQueue});
+      OperationToken token;
+      TEST_ASSERT_TRUE(dev.startApplyProfile(
+          comparatorProfile({200, 300, ComparatorQueue::ASSERT_1}), bus.nowMs, bus.nowMs + 100U,
+          token).inProgress());
+      while (bus.lastWriteReg != cmd::REG_LO_THRESH) {
+        TEST_ASSERT_FALSE(dev.poll(bus.nowMs, 1U).done);
+      }
+      (void)dev.cancelActiveOperation();
+      (void)finishOwner(dev, bus, token);
+      TEST_ASSERT_EQUAL_INT16(200, static_cast<int16_t>(bus.reg[cmd::REG_LO_THRESH]));
+      const uint32_t writes = bus.writeCalls;
+
+      Status st = Status::Ok();
+      bool starts = wasOn != 0U;  // These keep the cached queue.
+      switch (call) {
+        case 0: st = dev.setComparatorQueue(ComparatorQueue::ASSERT_1); starts = true; break;
+        case 1: st = dev.writeConfig(0x4480U); starts = true; break;
+        case 2: st = dev.setGain(Gain::FSR_1_024V); break;
+        case 3: st = dev.setMux(Mux::AIN1_GND); break;
+        case 4: st = dev.setDataRate(DataRate::SPS_8); break;
+        case 5: st = dev.setMode(Mode::CONTINUOUS); break;
+        case 6: st = dev.setComparatorLatch(ComparatorLatch::LATCHING); break;
+        case 7: st = dev.startConversion(Mux::AIN1_GND); break;
+        default: st = dev.writeRegister16(cmd::REG_HI_THRESH, 201U); starts = false; break;
+      }
+      if (starts) {
+        TEST_ASSERT_TRUE(st.is(Err::CONFIG_UNKNOWN));
+        assertNoIoSince(bus, writes, 0U);
+      } else {
+        TEST_ASSERT_TRUE(st.ok() || st.inProgress());
+        assertNoIoSince(bus, writes + 1U, 0U);
+      }
+      TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(oldQueue),
+                              static_cast<uint8_t>(dev.getComparatorQueue()));
+      TEST_ASSERT_TRUE(dev.hardwareConfigDirty());
+      TEST_ASSERT_EQUAL_UINT32(0U, bus.unusableComparatorStates);
+
+      if (call == 0U) {
+        TEST_ASSERT_TRUE(dev.disableComparator().ok());
+        TEST_ASSERT_TRUE(dev.startApplyProfile(
+            comparatorProfile({200, 300, ComparatorQueue::ASSERT_1}), bus.nowMs,
+            bus.nowMs + 100U, token).inProgress());
+        TEST_ASSERT_TRUE(finishOwner(dev, bus, token).status.ok());
+        TEST_ASSERT_TRUE(dev.setGain(Gain::FSR_1_024V).ok());
+        TEST_ASSERT_TRUE(dev.setComparatorQueue(ComparatorQueue::ASSERT_4).ok());
+      }
+    }
+  }
+}
+
+// Shutdown keeps a proven comparator and switches an unproven one off.
+void test_shutdown_keeps_only_a_proven_comparator() {
+  for (uint8_t unproven = 0; unproven < 4U; ++unproven) {
+    FakeBus bus;
+    ADS1115::ADS1115 dev;
+    initializeComparator(dev, bus, {-20, 20, ComparatorQueue::ASSERT_1});
+    if (unproven == 1U) {
+      TEST_ASSERT_TRUE(dev.writeRegister16(cmd::REG_LO_THRESH, 30U).ok());
+      bus.unusableComparatorStates = 0U;  // Raw access may do that.
+    } else if (unproven == 2U) {
+      TEST_ASSERT_TRUE(dev.invalidateDeviceState().ok());
+    } else if (unproven == 3U) {
+      int16_t low = 0;
+      int16_t high = 0;
+      bus.reg[cmd::REG_LO_THRESH] = 30U;
+      TEST_ASSERT_TRUE(dev.getThresholds(low, high).ok());
+    }
+    OperationToken token;
+    TEST_ASSERT_TRUE(dev.startShutdown(bus.nowMs, bus.nowMs + 1000U, token).inProgress());
+    TEST_ASSERT_TRUE(finishOwner(dev, bus, token).status.ok());
+    TEST_ASSERT_EQUAL_HEX16(unproven == 0U ? 0x0000U : 0x0003U,
+                            bus.reg[cmd::REG_CONFIG] & cmd::MASK_COMP_QUE);
+    TEST_ASSERT_EQUAL_UINT32(0U, bus.unusableComparatorStates);
+    assertTrust(dev, unproven == 0U ? ConfigurationState::VERIFIED : ConfigurationState::UNKNOWN);
+
+    // The desired profile still has the comparator.
+    TEST_ASSERT_TRUE(dev.startRecover(bus.nowMs, bus.nowMs + 1000U, token).inProgress());
+    TEST_ASSERT_TRUE(finishOwner(dev, bus, token).status.ok());
+    TEST_ASSERT_EQUAL_HEX16(0x0000U, bus.reg[cmd::REG_CONFIG] & cmd::MASK_COMP_QUE);
+    TEST_ASSERT_EQUAL_INT16(-20, static_cast<int16_t>(bus.reg[cmd::REG_LO_THRESH]));
+  }
+}
+
+static bool cacheMatchesChip(const ADS1115::ADS1115& dev, const FakeBus& bus) {
+  const uint16_t writable = 0x7FFFU;
+  return ((dev._buildConfigRegister() ^ bus.reg[cmd::REG_CONFIG]) & writable) == 0U &&
+         static_cast<int16_t>(bus.reg[cmd::REG_LO_THRESH]) == dev.getConfig().compThresholdLow &&
+         static_cast<int16_t>(bus.reg[cmd::REG_HI_THRESH]) == dev.getConfig().compThresholdHigh;
+}
+
+static void assertSweepInvariants(const ADS1115::ADS1115& dev, const FakeBus& bus) {
+  TEST_ASSERT_EQUAL_UINT32(0U, bus.unusableComparatorStates);
+  if (dev.configurationState() == ConfigurationState::VERIFIED) {
+    TEST_ASSERT_TRUE(cacheMatchesChip(dev, bus));
+    TEST_ASSERT_FALSE(dev.hardwareConfigDirty());
+  }
+}
+
+// Every job, ended after each possible number of transfers by a cancel, by the
+// deadline or by each kind of failed transfer. No step may show an enabled
+// comparator with an unusable pair, and VERIFIED needs a cache equal to the chip.
+void test_no_end_of_any_job_leaves_an_unusable_comparator() {
+  const ComparatorCase olds[] = {{20, 10, ComparatorQueue::DISABLE},
+                                 {0, 100, ComparatorQueue::DISABLE},
+                                 {0, 100, ComparatorQueue::ASSERT_1},
+                                 {0, -32768, ComparatorQueue::ASSERT_1}};
+  const ComparatorCase news[] = {{30, 5, ComparatorQueue::DISABLE},
+                                 {200, 300, ComparatorQueue::ASSERT_4},
+                                 {-50, -40, ComparatorQueue::ASSERT_1},
+                                 {7, -7, ComparatorQueue::ASSERT_1}};
+  const OperationKind kinds[] = {OperationKind::INITIALIZE, OperationKind::APPLY_PROFILE,
+                                 OperationKind::RECOVER, OperationKind::READ_SINGLE_SHOT,
+                                 OperationKind::SHUTDOWN};
+  enum : uint8_t { BY_CANCEL = WRONG_DATA + 1U, BY_DEADLINE, ENDS };
+  uint32_t ended = 0;
+  for (const ComparatorCase& before : olds) {
+    for (const ComparatorCase& next : news) {
+      for (uint8_t modes = 0; modes < 4U; ++modes) {
+        const Mode oldMode = (modes & 1U) != 0U ? Mode::CONTINUOUS : Mode::SINGLE_SHOT;
+        const Mode newMode = (modes & 2U) != 0U ? Mode::CONTINUOUS : Mode::SINGLE_SHOT;
+        for (const OperationKind kind : kinds) {
+          if (kind == OperationKind::READ_SINGLE_SHOT && oldMode == Mode::CONTINUOUS) {
+            continue;
+          }
+          for (uint8_t end = ADDRESS_NACK; end < ENDS; ++end) {
+            bool finished = false;
+            for (uint32_t stopAfter = 0; !finished; ++stopAfter) {
+              FakeBus bus;
+              ADS1115::ADS1115 first;
+              ADS1115::ADS1115 restarted;
+              initializeComparator(first, bus, before, oldMode);
+              ADS1115::ADS1115& dev =
+                  kind == OperationKind::INITIALIZE || kind == OperationKind::RECOVER ? restarted
+                                                                                      : first;
+              const DeviceProfile profile = comparatorProfile(next, newMode);
+              const uint32_t startMs = bus.nowMs;
+              const uint32_t limitMs = startMs + 100000U;
+              OperationToken token;
+              if (kind == OperationKind::INITIALIZE) {
+                TEST_ASSERT_TRUE(dev.bind(makeDriverConfig(bus), profile).ok());
+                TEST_ASSERT_TRUE(dev.startInitialize(startMs, limitMs, token).inProgress());
+              } else if (kind == OperationKind::RECOVER) {
+                TEST_ASSERT_TRUE(dev.bind(makeDriverConfig(bus), profile).ok());
+                TEST_ASSERT_TRUE(dev.startRecover(startMs, limitMs, token).inProgress());
+              } else if (kind == OperationKind::APPLY_PROFILE) {
+                TEST_ASSERT_TRUE(
+                    dev.startApplyProfile(profile, startMs, limitMs, token).inProgress());
+              } else if (kind == OperationKind::READ_SINGLE_SHOT) {
+                TEST_ASSERT_TRUE(
+                    dev.startRead(ChannelRequest{}, startMs, limitMs, token).inProgress());
+              } else {
+                TEST_ASSERT_TRUE(dev.startShutdown(startMs, limitMs, token).inProgress());
+              }
+
+              const uint32_t base = bus.transfers;
+              if (end <= WRONG_DATA) {
+                bus.faultKind = end;
+                bus.faultOnTransfer = base + stopAfter + 1U;
+              }
+              while (dev.jobActive() && bus.transfers - base <= stopAfter) {
+                if (bus.transfers - base == stopAfter && end == BY_CANCEL) {
+                  (void)dev.cancelActiveOperation();
+                  break;
+                }
+                if (bus.transfers - base == stopAfter && end == BY_DEADLINE) {
+                  bus.nowMs = limitMs;
+                }
+                (void)dev.poll(bus.nowMs, 1U);
+                assertSweepInvariants(dev, bus);
+                if (bus.nowMs == limitMs) {
+                  break;
+                }
+                bus.nowMs += 10U;
+              }
+              finished = bus.transfers - base < stopAfter;
+              bus.faultOnTransfer = 0U;
+              (void)finishOwner(dev, bus, token);
+              assertSweepInvariants(dev, bus);
+              ended++;
+
+              // Whatever the end left behind, ordinary calls keep the rule too.
+              for (uint8_t round = 0; round < 2U && dev.isInitialized(); ++round) {
+                (void)dev.setThresholds(110, 150);
+                (void)dev.setGain(Gain::FSR_1_024V);
+                assertSweepInvariants(dev, bus);
+                (void)dev.setComparatorQueue(ComparatorQueue::ASSERT_1);
+                (void)dev.setThresholds(-150, -110);
+                (void)dev.writeConfig(0x4580U);
+                (void)dev.setThresholds(-5, 0);
+                assertSweepInvariants(dev, bus);
+                (void)dev.startConversion();
+                (void)dev.setMode(Mode::SINGLE_SHOT);
+                assertSweepInvariants(dev, bus);
+                if (dev.startShutdown(bus.nowMs, bus.nowMs + 1000U, token).inProgress()) {
+                  (void)finishOwner(dev, bus, token);
+                }
+                assertSweepInvariants(dev, bus);
+              }
+              bus.nowMs += 200U;
+              bool ready = false;
+              (void)dev.service(bus.nowMs);
+              bus.nowMs += 200U;
+              (void)dev.service(bus.nowMs);
+              (void)dev.readConversionReady(ready);
+              TEST_ASSERT_TRUE(
+                  dev.startRecover(bus.nowMs, bus.nowMs + 1000U, token).inProgress());
+              TEST_ASSERT_TRUE(finishOwner(dev, bus, token).status.ok());
+              assertSweepInvariants(dev, bus);
+              assertTrust(dev, ConfigurationState::VERIFIED);
+            }
+          }
+        }
+      }
+    }
+  }
+  TEST_ASSERT_TRUE(ended > 10000U);
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_example_bus_clear_releases_lines_and_bounds_stuck_clock);
@@ -10315,5 +10803,15 @@ int main() {
   RUN_TEST(test_continuous_read_raw_is_not_starved_by_latest_reads);
   RUN_TEST(test_continuous_read_raw_refuses_an_uncertain_state);
   RUN_TEST(test_continuous_read_raw_without_a_clock_hook);
+  RUN_TEST(test_apply_switches_a_running_comparator_off_before_the_thresholds);
+  RUN_TEST(test_switching_the_comparator_off_does_not_start_conversions);
+  RUN_TEST(test_idle_preflight_keeps_the_comparator_off);
+  RUN_TEST(test_apply_with_a_wrong_threshold_readback_leaves_the_comparator_off);
+  RUN_TEST(test_threshold_update_after_an_ambiguous_one_needs_a_known_pair);
+  RUN_TEST(test_threshold_update_after_an_address_nack_is_possible);
+  RUN_TEST(test_threshold_update_without_a_safe_order_is_refused_while_running);
+  RUN_TEST(test_partly_applied_thresholds_refuse_every_comparator_start);
+  RUN_TEST(test_shutdown_keeps_only_a_proven_comparator);
+  RUN_TEST(test_no_end_of_any_job_leaves_an_unusable_comparator);
   return UNITY_END();
 }

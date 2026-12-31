@@ -18,7 +18,17 @@ Dates follow the [published GitHub releases](https://github.com/janhavelka/ADS11
   pattern. They return `INVALID_CONFIG` without bus access. Before, a later
   recovery could verify such a setup.
 - `setThresholds()` chooses the write order from the cached pair, so a running
-  comparator no longer sees a high threshold at or below the low one.
+  comparator no longer sees a high threshold at or below the low one. A change
+  without such an order is refused with `INVALID_CONFIG`; disable the comparator
+  first.
+- No apply, recovery or shutdown leaves an enabled comparator with thresholds that
+  are not proven, also when it is cancelled, expires or fails. The profile replay
+  switches an enabled comparator off first, which is one more transfer, and reads
+  both thresholds back before the last CONFIG write turns it on.
+- After a failed, raw or partial threshold write, `setThresholds()`,
+  `setComparatorQueue()`, `writeConfig()`, the CONFIG setters and direct starts
+  answer `CONFIG_UNKNOWN` without bus access if they would leave the comparator on.
+  `disableComparator()`, recovery and raw access still work.
 - A shutdown from `UNKNOWN` trust no longer edits the retained last verified
   profile record.
 - `readBlocking()` and `shutdown()` keep the first failure when the clock also

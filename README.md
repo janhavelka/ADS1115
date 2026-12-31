@@ -216,8 +216,10 @@ Successful owner initialization and recovery perform:
 1. CONFIG-register reachability probe;
 2. single-shot idle request, conservative wait, and CONFIG/OS verification when
    activity is observed or remains uncertain;
-3. low-threshold, high-threshold, and CONFIG writes;
-4. low-threshold, high-threshold, and CONFIG readback.
+3. one CONFIG write that switches the comparator off, if it was on and step 2
+   was not needed;
+4. low-threshold and high-threshold writes, then readback of both;
+5. CONFIG write and readback. Only this write turns a comparator on.
 
 ADS1115 has no chip-ID register. This proves address reachability and register
 profile plausibility, not silicon identity. The dynamic OS bit is excluded from
@@ -254,9 +256,9 @@ Conversion-time wait polls consume zero callbacks.
 
 | Operation | Callback sequence | Callbacks |
 | --- | --- | ---: |
-| `startInitialize()` | tracked probe, idle reconciliation if needed, 3 writes, 3 readbacks | 7 normally, 8 + idle polls during reconciliation |
-| `startApplyProfile()` | conditional probe and idle reconciliation, 3 writes, 3 readbacks | 6 normally, 7 with probe alone, 8 + idle polls during reconciliation |
-| `startRecover()` | tracked probe, idle reconciliation if needed, 3 writes, 3 readbacks | 7 normally, 8 + idle polls during reconciliation |
+| `startInitialize()` | tracked probe, idle reconciliation or comparator off if needed, 3 writes, 3 readbacks | 7 normally, 8 with the comparator on, 8 + idle polls during reconciliation |
+| `startApplyProfile()` | conditional probe and idle reconciliation, comparator off if needed, 3 writes, 3 readbacks | 6 normally, 7 with the comparator on, one more with a probe alone, 8 + idle polls during reconciliation |
+| `startRecover()` | tracked probe, idle reconciliation or comparator off if needed, 3 writes, 3 readbacks | 7 normally, 8 with the comparator on, 8 + idle polls during reconciliation |
 | `startRead()` | single-shot CONFIG write, masked CONFIG verification, conversion read | 2 + readiness polls |
 | `startShutdown()` | single-shot CONFIG write, idle wait if needed, CONFIG/OS verification | 1 + readiness polls |
 
@@ -403,6 +405,15 @@ voltage trip points change with gain. Applications that require fixed voltage
 thresholds must recalculate the codes and apply a matching profile when PGA
 changes.
 
+The comparator never runs with a pair that is not proven to be usable
+(TI SBAS444E §8.1.4). A profile replay switches an enabled output off, writes and
+reads back both thresholds, and turns the output on with the last write, so
+ALERT/RDY is released for the time of five transfers. After a cancelled or
+failed replay the output stays off. While the thresholds are unproven, typed
+calls that would write an enabled comparator answer `CONFIG_UNKNOWN` without bus
+access and a shutdown switches the output off. `disableComparator()`, recovery and
+raw register access always work.
+
 For conversion-ready mode the ADS1115 requires only low-threshold bit 15 clear,
 high-threshold bit 15 set, and an enabled comparator queue. Mode, latch,
 polarity, queue depth, and the remaining threshold bits do not disable that
@@ -467,7 +478,7 @@ Review the following behavior changes before upgrading.
 | Surface | 2.0 contract |
 | --- | --- |
 | `Config` / `begin()` | Synchronous compatibility facade; initialization now always performs full readback. |
-| `recover()` / `shutdown()` | Bounded synchronous facades over the same engine. Recovery normally uses 7 callbacks; active or uncertain conversion state adds idle reconciliation before replay. Shutdown uses one write plus bounded CONFIG/OS readiness polls. Timed idle waits require `Config::nowMs`; a clean verified single-shot shutdown retains a clockless write/readback path. |
+| `recover()` / `shutdown()` | Bounded synchronous facades over the same engine. Recovery normally uses 7 callbacks, 8 with an enabled comparator; active or uncertain conversion state adds idle reconciliation before replay. Shutdown uses one write plus bounded CONFIG/OS readiness polls. Timed idle waits require `Config::nowMs`; a clean verified single-shot shutdown retains a clockless write/readback path. |
 | `end()` | Bus-silent alias for `unbind()`; call `shutdown()` explicitly when hardware idle is required. |
 | Direct setters / `writeConfig()` | Advanced diagnostics; a successful mutation becomes the desired recovery profile and makes profile state `UNKNOWN` until verified replay. |
 | Raw register writes | Advanced diagnostics; mark cache/hardware state dirty and preserve ambiguous write failures. Raw CONFIG writes require conversion reconciliation; raw writes do not replace the desired recovery profile. |
