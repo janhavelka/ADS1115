@@ -11,6 +11,8 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 
+#include "examples/common/I2cTransport.h"
+
 #include "ADS1115/ADS1115.h"
 
 namespace {
@@ -42,33 +44,6 @@ uint32_t nextSampleAtMs = 0;
 uint8_t recoveryAttempts = 0;
 
 bool failed = false;
-
-ADS1115::Status mapWireStatus(uint8_t result) {
-  switch (result) {
-    case 0:
-      return ADS1115::Status::Ok();
-    case 1:
-      return ADS1115::Status::Error(ADS1115::Err::INVALID_PARAM,
-                                    "Wire buffer rejected transfer", result);
-    case 2:
-      // Arduino-ESP32 also returns 2 for lock and controller failures, so this
-      // is no proof that the address phase failed.
-      return ADS1115::Status::Error(ADS1115::Err::I2C_ERROR,
-                                    "I2C error, phase not proven", result);
-    case 3:
-      return ADS1115::Status::Error(ADS1115::Err::I2C_NACK_DATA,
-                                    "I2C data NACK", result);
-    case 4:
-      return ADS1115::Status::Error(ADS1115::Err::I2C_BUS,
-                                    "I2C bus error", result);
-    case 5:
-      return ADS1115::Status::Error(ADS1115::Err::I2C_TIMEOUT,
-                                    "I2C timeout", result);
-    default:
-      return ADS1115::Status::Error(ADS1115::Err::I2C_ERROR,
-                                    "Unknown Wire error", result);
-  }
-}
 
 ADS1115::Status lockBus(SharedBusOwner& owner, uint32_t timeoutMs,
                         uint32_t& remainingMs) {
@@ -125,7 +100,7 @@ ADS1115::Status ownerWrite(uint8_t address, const uint8_t* data, size_t length,
     return ADS1115::Status::Error(ADS1115::Err::I2C_ERROR,
                                   "Incomplete Wire write");
   }
-  return mapWireStatus(owner.wire->endTransmission(true));
+  return transport::mapWireStatus(owner.wire->endTransmission(true));
 }
 
 ADS1115::Status ownerWriteRead(uint8_t address, const uint8_t* tx,
@@ -153,7 +128,7 @@ ADS1115::Status ownerWriteRead(uint8_t address, const uint8_t* tx,
   }
   // ESP32 Wire stages the pointer and holds its lock until requestFrom()
   // runs the combined transfer. Use the budget left by lockBus() for both.
-  status = mapWireStatus(owner.wire->endTransmission(false));
+  status = transport::mapWireStatus(owner.wire->endTransmission(false));
   if (!status.ok()) {
     return status;
   }

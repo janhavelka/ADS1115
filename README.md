@@ -533,7 +533,7 @@ configuration-trust behavior changed.
 
 | Example | Intent | Limits |
 | --- | --- | --- |
-| `examples/02_owner_safe_poll/` | Production ownership pattern: static mutex, shared-bus timeout enforcement, tokened operations, one callback per scheduler pass, and two bounded owner-driven recovery attempts before failure is latched. | Example pins, recovery policy, and sample channel meaning must be replaced by the product profile. |
+| `examples/02_owner_safe_poll/` | Production ownership pattern: static mutex, shared-bus timeout enforcement, tokened operations, one callback per scheduler pass, and two bounded owner-driven recovery attempts before failure is latched. It takes the Wire result mapping from `examples/common/I2cTransport.h`. | Example pins, recovery policy, and sample channel meaning must be replaced by the product profile. |
 | `examples/01_basic_bringup_cli/` | The diagnostic Arduino bring-up CLI and HIL console, including `own ...` commands for exercising the owner lifecycle. | It has no shared-bus mutex and it is not a production bus manager. |
 | `examples/esp_idf/basic/` | Native IDF `app_main`, `i2c_master`, fixed-buffer diagnostic CLI, `esp_timer`, and FreeRTOS integration. | Externally serialized demo with coarse `esp_err_t` mapping; it does not include a shared-bus mutex. |
 

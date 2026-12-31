@@ -103,7 +103,7 @@ Dates follow the [published GitHub releases](https://github.com/janhavelka/ADS11
   where the old behaviour is wanted.
 - `Config::offlineThreshold` 0 now switches the `OFFLINE` label off. Before, it
   acted as 1.
-- The ESP-IDF component now requires ESP-IDF 5.5.5 or newer, before 5.0. The
+- The ESP-IDF component now requires ESP-IDF 5.5.5 instead of 5.0 or newer. The
   native CI build moved from 5.3.5 to 5.5.5 for both targets. One more build
   checks the ESP32-S3 with ESP-IDF 6.1.
 - PlatformIO now applies Git metadata and optional `SOURCE_DATE_EPOCH` time

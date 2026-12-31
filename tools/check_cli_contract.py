@@ -45,10 +45,12 @@ def ensure_exists(path: pathlib.Path, label: str) -> None:
 def main() -> int:
     common_dir = ROOT / "examples" / "common"
     bringup_main = ROOT / "examples" / "01_basic_bringup_cli" / "main.cpp"
+    owner_main = ROOT / "examples" / "02_owner_safe_poll" / "main.cpp"
     hil_runner = ROOT / "tools" / "run_i2c_hil.py"
 
     ensure_exists(common_dir, "common example directory")
     ensure_exists(bringup_main, "bringup CLI example")
+    ensure_exists(owner_main, "owner example")
     ensure_exists(hil_runner, "classified HIL runner")
 
     for name in REQUIRED_COMMON:
@@ -57,6 +59,14 @@ def main() -> int:
     text = bringup_main.read_text(encoding="utf-8", errors="replace")
     hil_runner_text = hil_runner.read_text(encoding="utf-8", errors="replace")
     readme = (ROOT / "README.md").read_text(encoding="utf-8", errors="replace")
+
+    # The native test covers the result mapping of I2cTransport.h only.
+    owner = owner_main.read_text(encoding="utf-8", errors="replace")
+    ends = owner.count("endTransmission(")
+    if ends == 0 or ends != len(
+        re.findall(r"\btransport::mapWireStatus\(\s*owner\.wire->endTransmission\(", owner)
+    ):
+        fail("the owner example must map each Wire result with transport::mapWireStatus()")
 
     process_start = text.find("void processCommand(")
     setup_start = text.find("\nvoid setup()", process_start)
