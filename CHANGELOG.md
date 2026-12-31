@@ -21,9 +21,9 @@ Dates follow the [published GitHub releases](https://github.com/janhavelka/ADS11
   comparator no longer sees a high threshold at or below the low one.
 - A shutdown from `UNKNOWN` trust no longer edits the retained last verified
   profile record.
-- `readBlocking()` and `shutdown()` keep the first failure in the terminal result
-  and in the dirty diagnostic when the clock also stalls. The call itself still
-  returns `CLOCK_STALLED`.
+- `readBlocking()` and `shutdown()` keep the first failure when the clock also
+  stalls: as return value, in the terminal result and in the dirty diagnostic.
+  `CLOCK_STALLED` then stands in the new `OperationResult::laterStatus`.
 - A cancel or deadline between the CONFIG write of a continuous profile and its
   readback now waits the quiet interval (`RECONCILIATION_REQUIRED`) before the
   terminal result, for initialize, apply and recover.
@@ -43,6 +43,26 @@ Dates follow the [published GitHub releases](https://github.com/janhavelka/ADS11
   Changing the clock before the first device handle exists can fail on
   Arduino-ESP32 3.3.11. The example also keeps the repeated-start transfer
   together so Wire can release its lock after the read.
+- The first poll after a long gap ends an expired operation. Before, a poll 24.9
+  to 49.7 days late could still start transfers. Quiet intervals also end after
+  such a gap, and an older clock reading no longer ends a direct conversion wait.
+- After a failed conversion read, readiness comes from the chip again or, in
+  continuous mode, after a new interval.
+- A direct conversion whose chip stays busy ends with `TIMEOUT` instead of "not
+  ready" for ever. Recovery is then required.
+
+### Added
+
+- `invalidateDeviceState()` tells the driver, without bus access, that the chip
+  may have restarted. Typed reads and direct starts wait for a recovery.
+- `OperationResult::laterStatus` keeps the first later failure beside the first
+  one, for example a deadline that passes during the quiet interval.
+- `DriverConfig::clockStepMs` and `Config::clockStepMs` (default 1) lengthen the
+  conversion waits for a coarse clock.
+- The class documentation lists all calls that write to the chip, and the README
+  lists every chip function with its calls. `tools/check_driver_tables.py`
+  compares both tables and the literal constant table of the native test with
+  the code.
 
 ### Changed
 

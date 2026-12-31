@@ -177,6 +177,10 @@ struct DriverConfig {
   I2cWriteReadFn i2cWriteRead = nullptr; ///< Required repeated-start read callback
   void* i2cUser = nullptr; ///< Opaque application transport context
   uint32_t transferTimeoutMs = 50; ///< Cap in 1..INT32_MAX ms; poll may supply a shorter timeout
+
+  /// Step of the owner clock in 1..100 ms, for example 10 for a 100 Hz tick.
+  /// Conversion waits last whole steps that cover the slowest conversion plus one.
+  uint32_t clockStepMs = 1;
 };
 
 /// @brief Complete desired hardware register profile.
@@ -247,6 +251,8 @@ int8_t positiveInput(Mux mux);
 /// @return Negative AIN index, -1 for GND, or -2 for an invalid MUX.
 int8_t negativeInput(Mux mux);
 /// Derive a bounded duration for channelCount conversions plus caller margin.
+/// It assumes a 1-ms clock step. With a coarser DriverConfig::clockStepMs add two
+/// steps per conversion to schedulingMarginMs.
 /// @param channelCount Number of sequential conversions.
 /// @param rate Conversion data rate.
 /// @param schedulingMarginMs Caller-owned callback and scheduling allowance.
@@ -308,6 +314,9 @@ struct Config {
 
   // === Health Tracking ===
   uint8_t offlineThreshold = 5;    ///< Passive diagnostic threshold; never gates owner I/O
+
+  // === Clock ===
+  uint32_t clockStepMs = 1; ///< Step of nowMs in 1..100 ms; see DriverConfig::clockStepMs
 };
 
 } // namespace ADS1115

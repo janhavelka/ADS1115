@@ -11,6 +11,7 @@ namespace {
 
 constexpr uint8_t kMinAddress = 0x48;
 constexpr uint8_t kMaxAddress = 0x4B;
+constexpr uint32_t kMaxClockStepMs = 100;
 constexpr uint16_t kConfigReadbackMask =
     cmd::MASK_MUX | cmd::MASK_PGA | cmd::MASK_MODE | cmd::MASK_DR |
     cmd::MASK_COMP_MODE | cmd::MASK_COMP_POL | cmd::MASK_COMP_LAT |
@@ -215,11 +216,29 @@ Status terminalTransportStatus(Status status) {
              : status;
 }
 
-uint32_t compatibilityProfileBudgetMs(uint32_t transferTimeoutMs) {
+// Milliseconds since startMs. Two owner tasks can sample the clock in another
+// order than they call, so a reading up to 60 s older than the start counts as
+// zero. Every other distance is time that has passed, also past 2^31 ms.
+uint32_t elapsedSince(uint32_t nowMs, uint32_t startMs) {
+  constexpr uint32_t kOlderReadingMs = 60000U;
+  const uint32_t elapsedMs = nowMs - startMs;
+  return elapsedMs > UINT32_MAX - kOlderReadingMs ? 0U : elapsedMs;
+}
+
+// Whole clock steps that cover the slowest conversion, plus one step because the
+// first one can be nearly over when the wait starts.
+uint32_t conversionWaitMs(DataRate rate, uint32_t clockStepMs) {
+  constexpr uint32_t kFixedGuardUs = 1000U;  // part of worstCaseConversionTimeUs()
+  const uint32_t slowPeriodUs = worstCaseConversionTimeUs(rate) - kFixedGuardUs;
+  const uint32_t stepUs = clockStepMs * 1000U;
+  return ((slowPeriodUs + stepUs - 1U) / stepUs + 1U) * clockStepMs;
+}
+
+uint32_t compatibilityProfileBudgetMs(uint32_t transferTimeoutMs, uint32_t clockStepMs) {
   // Probe + idle write/readback + six apply transfers, with room for an OS
   // retry and the slowest idle guard. Saturate before converting to a deadline.
   const uint64_t budget = static_cast<uint64_t>(transferTimeoutMs) * 10ULL +
-      2ULL * ((worstCaseConversionTimeUs(DataRate::SPS_8) + 999ULL) / 1000ULL) + 8ULL;
+      2ULL * conversionWaitMs(DataRate::SPS_8, clockStepMs) + 8ULL * clockStepMs;
   return budget > static_cast<uint64_t>(INT32_MAX)
              ? static_cast<uint32_t>(INT32_MAX) : static_cast<uint32_t>(budget);
 }
@@ -352,6 +371,9 @@ Status ADS1115::bind(const DriverConfig& driverConfig, const DeviceProfile& prof
       driverConfig.transferTimeoutMs > static_cast<uint32_t>(INT32_MAX)) {
     return Status::Error(Err::INVALID_CONFIG, "Invalid transport binding");
   }
+  if (driverConfig.clockStepMs == 0 || driverConfig.clockStepMs > kMaxClockStepMs) {
+    return Status::Error(Err::INVALID_CONFIG, "Clock step must be 1..100 ms");
+  }
   Status st = validateDeviceProfile(profile);
   if (!st.ok()) {
     return st;
@@ -370,6 +392,7 @@ Status ADS1115::bind(const DriverConfig& driverConfig, const DeviceProfile& prof
   _config.i2cWriteRead = driverConfig.i2cWriteRead;
   _config.i2cUser = driverConfig.i2cUser;
   _config.i2cTimeoutMs = driverConfig.transferTimeoutMs;
+  _config.clockStepMs = driverConfig.clockStepMs;
   _config.strictInitVerify = true;
   _loadProfileIntoConfig(profile);
   _bound = true;
@@ -409,7 +432,8 @@ void ADS1115::unbind() {
   _operationKind = OperationKind::NONE;
   _operationState = OperationState::IDLE;
   _operationToken = OperationToken{};
-  _operationDeadlineMs = 0;
+  _operationStartMs = 0;
+  _operationLimitMs = 0;
   _pollNowMs = 0;
   _activeTransferTimeoutMs = 0;
   _resetOperationScratch();
@@ -434,7 +458,10 @@ Status ADS1115::_beginOperation(OperationKind kind, uint32_t nowMs,
   _resetOperationScratch();
   _operationKind = kind;
   _operationState = OperationState::ACTIVE;
-  _operationDeadlineMs = deadlineMs;
+  // Only the distance is kept: a signed compare with the deadline itself would
+  // call a poll that comes 24.9 days late "in time".
+  _operationStartMs = nowMs;
+  _operationLimitMs = deadlineMs - nowMs;
   _activeTransferTimeoutMs = _config.i2cTimeoutMs;
   _operationToken.value = _nextOperationToken++;
   if (_nextOperationToken == 0) {
@@ -585,9 +612,10 @@ PollResult ADS1115::poll(uint32_t nowMs, uint8_t maxTransactions) {
   uint8_t budget = _instructionBudget(maxTransactions);
   uint8_t used = 0;
 
-  const int32_t remainingMs = static_cast<int32_t>(_operationDeadlineMs - nowMs);
-  if (remainingMs > 0) {
-    const uint32_t remaining = static_cast<uint32_t>(remainingMs);
+  const uint32_t elapsedMs = elapsedSince(nowMs, _operationStartMs);
+  const bool expired = elapsedMs >= _operationLimitMs;
+  if (!expired) {
+    const uint32_t remaining = _operationLimitMs - elapsedMs;
     if (budget > remaining) {
       budget = static_cast<uint8_t>(remaining);
     }
@@ -596,7 +624,7 @@ PollResult ADS1115::poll(uint32_t nowMs, uint8_t maxTransactions) {
     _activeTransferTimeoutMs = std::min(perCallbackBudget, _config.i2cTimeoutMs);
   }
 
-  if (_deadlineReached(nowMs) && _jobState != JobState::WAIT_IDLE_AFTER_ABANDON) {
+  if (expired && _jobState != JobState::WAIT_IDLE_AFTER_ABANDON) {
     const Status timeout = Status::Error(Err::TIMEOUT, "Operation deadline reached");
     if (_operationKind == OperationKind::READ_SINGLE_SHOT &&
         _jobStartWriteAttempted) {
@@ -762,11 +790,11 @@ PollResult ADS1115::poll(uint32_t nowMs, uint8_t maxTransactions) {
             // callback. Arm the wait at this post-callback owner boundary.
             _conversionStartMs = nowMs;
             _conversionStartMsValid = true;
-            _jobNextReadyPollMs = nowMs + _jobWaitDurationMs;
+            _jobWaitStartMs = nowMs;
             _jobWaitStartPending = false;
             return _pollResult(_lastJobStatus, used);
           }
-          if (static_cast<int32_t>(nowMs - _jobNextReadyPollMs) < 0) {
+          if (elapsedSince(nowMs, _jobWaitStartMs) < _jobWaitDurationMs) {
             return _pollResult(_lastJobStatus, used);
           }
         }
@@ -896,13 +924,13 @@ PollResult ADS1115::poll(uint32_t nowMs, uint8_t maxTransactions) {
           // Preserve a full guard against observing the pre-start OS=1 level.
           _conversionStartMs = nowMs;
           _conversionStartMsValid = true;
-          const uint32_t conversionMs =
-              (worstCaseConversionTimeUs(_desiredProfile.dataRate) + 999UL) / 1000UL;
-          _jobNextReadyPollMs = nowMs + conversionMs;
+          _jobWaitStartMs = nowMs;
+          _jobWaitDurationMs =
+              conversionWaitMs(_desiredProfile.dataRate, _config.clockStepMs);
           _jobWaitStartPending = false;
           return _pollResult(_lastJobStatus, used);
         }
-        if (static_cast<int32_t>(nowMs - _jobNextReadyPollMs) < 0) {
+        if (elapsedSince(nowMs, _jobWaitStartMs) < _jobWaitDurationMs) {
           return _pollResult(_lastJobStatus, used);
         }
         _jobState = JobState::SINGLE_SHOT_POLL_READY;
@@ -929,8 +957,8 @@ PollResult ADS1115::poll(uint32_t nowMs, uint8_t maxTransactions) {
         if ((configReg & cmd::MASK_OS) != cmd::OS_IDLE) {
           const uint32_t retryIntervalMs =
               (worstCaseConversionTimeUs(_desiredProfile.dataRate) + 7999U) / 8000U;
-          _jobNextReadyPollMs = nowMs +
-              (retryIntervalMs == 0U ? 1U : retryIntervalMs);
+          _jobWaitStartMs = nowMs;
+          _jobWaitDurationMs = retryIntervalMs == 0U ? 1U : retryIntervalMs;
           _jobState = JobState::SINGLE_SHOT_WAIT_CONVERSION;
           return _pollResult(_lastJobStatus, used);
         }
@@ -996,17 +1024,20 @@ PollResult ADS1115::poll(uint32_t nowMs, uint8_t maxTransactions) {
       }
 
       case JobState::WAIT_IDLE_AFTER_ABANDON: {
+        if (expired) {
+          _noteLaterStatus(Status::Error(Err::TIMEOUT, "Operation deadline reached"));
+        }
         if (_abandonWaitStartPending) {
           // The timestamp supplied to the I2C-start poll was sampled before the
           // blocking callback. Arm the quiet interval only at the next owner
           // poll, which is the first trustworthy post-callback boundary.
-          const uint32_t conversionMs =
-              (worstCaseConversionTimeUs(_operationGuardDataRate()) + 999UL) / 1000UL;
-          _abandonWaitUntilMs = nowMs + conversionMs;
+          _abandonWaitStartMs = nowMs;
+          _abandonWaitDurationMs =
+              conversionWaitMs(_operationGuardDataRate(), _config.clockStepMs);
           _abandonWaitStartPending = false;
           return _pollResult(_abandonStatus, used);
         }
-        if (static_cast<int32_t>(nowMs - _abandonWaitUntilMs) < 0) {
+        if (elapsedSince(nowMs, _abandonWaitStartMs) < _abandonWaitDurationMs) {
           return _pollResult(_abandonStatus, used);
         }
         _conversionStarted = _conversionNeedsReconciliation;
@@ -1040,7 +1071,7 @@ PollResult ADS1115::poll(uint32_t nowMs, uint8_t maxTransactions) {
           _conversionReady = false;
           _conversionStartMsValid = false;
           _jobWaitDurationMs =
-              (worstCaseConversionTimeUs(_operationGuardDataRate()) + 999UL) / 1000UL;
+              conversionWaitMs(_operationGuardDataRate(), _config.clockStepMs);
           _jobWaitStartPending = true;
           _shutdownWaitForIdle = true;
           _jobState = JobState::APPLY_VERIFY_CONFIG;
@@ -1083,6 +1114,7 @@ CancelDisposition ADS1115::cancelActiveOperation() {
   const Status cancelled = Status::Error(Err::CANCELLED, "Operation cancelled");
   if (_operationState == OperationState::RECONCILING &&
       _jobState == JobState::WAIT_IDLE_AFTER_ABANDON) {
+    _noteLaterStatus(cancelled);
     return CancelDisposition::RECONCILIATION_REQUIRED;
   }
   if (_modeWriteMayStillConvert()) {
@@ -1183,6 +1215,7 @@ Status ADS1115::begin(const Config& config) {
   driverConfig.i2cWriteRead = requestedConfig.i2cWriteRead;
   driverConfig.i2cUser = requestedConfig.i2cUser;
   driverConfig.transferTimeoutMs = requestedConfig.i2cTimeoutMs;
+  driverConfig.clockStepMs = requestedConfig.clockStepMs;
   st = bind(driverConfig, profile);
   if (!st.ok()) {
     return st;
@@ -1208,7 +1241,8 @@ Status ADS1115::begin(const Config& config) {
   const uint32_t nowMs = requestedConfig.nowMs != nullptr
                              ? requestedConfig.nowMs(requestedConfig.timeUser)
                              : 0;
-  const uint32_t initBudgetMs = compatibilityProfileBudgetMs(_config.i2cTimeoutMs);
+  const uint32_t initBudgetMs =
+      compatibilityProfileBudgetMs(_config.i2cTimeoutMs, _config.clockStepMs);
   OperationToken token;
   st = startInitialize(nowMs, nowMs + initBudgetMs, token);
   if (st.code != Err::IN_PROGRESS) {
@@ -1278,15 +1312,15 @@ Status ADS1115::shutdown() {
       priorProfileTrusted
           ? _config.dataRate
           : DataRate::SPS_8;
-  const uint32_t conversionMs =
-      (worstCaseConversionTimeUs(shutdownGuardRate) + 999UL) / 1000UL;
+  const uint32_t conversionMs = conversionWaitMs(shutdownGuardRate, _config.clockStepMs);
   uint32_t retryMs =
       (worstCaseConversionTimeUs(shutdownGuardRate) + 7999U) / 8000U;
   if (retryMs == 0U) {
     retryMs = 1U;
   }
   const uint64_t requestedBudget =
-      static_cast<uint64_t>(_config.i2cTimeoutMs) * 3ULL + conversionMs + retryMs + 2ULL;
+      static_cast<uint64_t>(_config.i2cTimeoutMs) * 3ULL + conversionMs + retryMs +
+      2ULL * _config.clockStepMs;
   const uint32_t budgetMs =
       requestedBudget > static_cast<uint64_t>(INT32_MAX)
           ? static_cast<uint32_t>(INT32_MAX)
@@ -1303,13 +1337,16 @@ Status ADS1115::shutdown() {
     const uint32_t loopNowMs = hasClock ? _nowMs() : 0U;
     if (hasClock) {
       if (loopNowMs == lastObservedMs) {
-        if (sameTickPolls >= kMaxSameTickPolls) {
+        if (sameTickPolls >= kMaxSameTickPolls * _config.clockStepMs) {
           const Status stalled = Status::Error(Err::CLOCK_STALLED,
                                                "Timebase did not advance",
                                                static_cast<int32_t>(sameTickPolls));
           if (_operationState == OperationState::RECONCILING) {
             // An earlier failure owns the result and the dirty record.
-          } else if (_jobAnyWriteConfirmed && _conversionStarted) {
+            _noteLaterStatus(stalled);
+            return _abandonStatus;
+          }
+          if (_jobAnyWriteConfirmed && _conversionStarted) {
             _replaceHardwareConfigDirty(stalled);
             (void)_abandonConversion(stalled, OperationState::FAILED, 0);
           } else {
@@ -1385,13 +1422,29 @@ Status ADS1115::recover() {
     return Status::Error(Err::NOT_INITIALIZED, "Driver not initialized");
   }
   const uint32_t nowMs = _config.nowMs != nullptr ? _nowMs() : 0;
-  const uint32_t budgetMs = compatibilityProfileBudgetMs(_config.i2cTimeoutMs);
+  const uint32_t budgetMs =
+      compatibilityProfileBudgetMs(_config.i2cTimeoutMs, _config.clockStepMs);
   OperationToken token;
   Status st = startRecover(nowMs, nowMs + budgetMs, token);
   if (st.code != Err::IN_PROGRESS) {
     return st;
   }
   return _runCompatibilityOperation(token);
+}
+
+Status ADS1115::invalidateDeviceState() {
+  if (!_bound) {
+    return Status::Error(Err::NOT_INITIALIZED, "Driver not bound");
+  }
+  if (_jobActive) {
+    return _jobBusyStatus();
+  }
+  _replaceHardwareConfigDirty(
+      Status::Error(Err::CONFIG_UNKNOWN, "Device state invalidated by the application"));
+  // Nothing proves that the chip is idle. This also drops a waiting value and
+  // makes the next recovery stop the chip and wait first.
+  _requireConversionReconciliation();
+  return Status::Ok();
 }
 
 Status ADS1115::getSettings(SettingsSnapshot& out) const {
@@ -1540,7 +1593,9 @@ Status ADS1115::_readConversionReadyAt(uint32_t nowMs, bool& ready) {
     ready = true;
     return Status::Ok();
   }
-  if (!_conversionStarted) {
+  // Set by a failed conversion read: finished, but only the chip may say so.
+  const bool askAgain = !_conversionStarted && _conversionStartMsValid;
+  if (!_conversionStarted && !askAgain) {
     if (_config.mode == Mode::CONTINUOUS) {
       // An interrupted replay or shutdown can leave the ADC stopped while
       // the cached mode is still continuous. Elapsed time cannot restart it.
@@ -1559,7 +1614,8 @@ Status ADS1115::_readConversionReadyAt(uint32_t nowMs, bool& ready) {
 
   const bool continuous = _config.mode == Mode::CONTINUOUS;
   const uint32_t waitMs = getConversionTimeMs() + (continuous ? _continuousLeadMs : 0U);
-  if ((nowMs - _conversionStartMs) < waitMs) {
+  const uint32_t elapsedMs = elapsedSince(nowMs, _conversionStartMs);
+  if (elapsedMs < waitMs && !askAgain) {
     return Status::Ok();
   }
 
@@ -1594,6 +1650,13 @@ Status ADS1115::_readConversionReadyAt(uint32_t nowMs, bool& ready) {
     _conversionReady = true;
     _conversionStartMsValid = false;
     ready = true;
+  } else if (elapsedMs >= waitMs + conversionWaitMs(DataRate::SPS_8, _config.clockStepMs)) {
+    // Even the slowest rate would be done by now, so this chip never gets ready.
+    const Status stuck =
+        Status::Error(Err::TIMEOUT, "Conversion stayed busy", configReg);
+    _replaceHardwareConfigDirty(stuck);
+    _requireConversionReconciliation();
+    return stuck;
   }
 
   return Status::Ok();
@@ -1627,6 +1690,15 @@ Status ADS1115::readLatestRaw(int16_t& out) {
   uint16_t rawReg = 0;
   Status st = readRegister16(cmd::REG_CONVERSION, rawReg);
   if (!st.ok()) {
+    if (_conversionReady && !_jobActive) {
+      // Ready must come from the chip or from a new interval, not from before.
+      if (_config.mode == Mode::CONTINUOUS) {
+        _restartContinuousTiming(0U);
+      } else {
+        _conversionReady = false;
+        _conversionStartMsValid = true;
+      }
+    }
     return st;
   }
 
@@ -1705,13 +1777,16 @@ Status ADS1115::readBlocking(int16_t& out, uint32_t timeoutMs) {
   while (_jobActive) {
     uint32_t loopNowMs = _nowMs();
     if (loopNowMs == lastObservedMs) {
-      if (sameTickPolls >= kMaxSameTickPolls) {
+      if (sameTickPolls >= kMaxSameTickPolls * _config.clockStepMs) {
         const Status stalled = Status::Error(Err::CLOCK_STALLED,
                                              "Timebase did not advance",
                                              static_cast<int32_t>(sameTickPolls));
         if (_operationState == OperationState::RECONCILING) {
           // An earlier failure owns the result.
-        } else if (_jobStartWriteAttempted) {
+          _noteLaterStatus(stalled);
+          return _abandonStatus;
+        }
+        if (_jobStartWriteAttempted) {
           (void)_abandonConversion(stalled, OperationState::FAILED, 0);
         } else {
           (void)_finishOperation(stalled, OperationState::FAILED, 0);
@@ -1783,12 +1858,11 @@ Status ADS1115::startSingleShot(Mux mux) {
   request.mux = mux;
   request.gain = _config.gain;
   const uint32_t nowMs = _nowMs();
-  const uint32_t transferMarginMs =
-      _config.i2cTimeoutMs > (static_cast<uint32_t>(INT32_MAX) - 4U) / 3U
-          ? static_cast<uint32_t>(INT32_MAX)
-          : _config.i2cTimeoutMs * 3U + 4U;
-  const uint32_t durationMs = operationDeadlineMs(
-      1, _config.dataRate, transferMarginMs);
+  const uint64_t requestedMs = static_cast<uint64_t>(_config.i2cTimeoutMs) * 3ULL +
+      conversionWaitMs(_config.dataRate, _config.clockStepMs) + 4ULL * _config.clockStepMs;
+  const uint32_t durationMs = requestedMs > static_cast<uint64_t>(INT32_MAX)
+                                  ? static_cast<uint32_t>(INT32_MAX)
+                                  : static_cast<uint32_t>(requestedMs);
   OperationToken token;
   return startRead(request, nowMs, nowMs + durationMs, token);
 }
@@ -1815,7 +1889,7 @@ Status ADS1115::startApplyConfigJob() {
                          "nowMs required by compatibility staged API");
   }
   const uint32_t nowMs = _nowMs();
-  const uint32_t durationMs = compatibilityProfileBudgetMs(_config.i2cTimeoutMs);
+  const uint32_t durationMs = compatibilityProfileBudgetMs(_config.i2cTimeoutMs, _config.clockStepMs);
   OperationToken token;
   return startApplyProfile(profileFromConfig(_config), nowMs, nowMs + durationMs, token);
 }
@@ -2208,7 +2282,8 @@ Status ADS1115::enableConversionReadyPin() {
 
 Status ADS1115::_applyCachedConfigSynchronously() {
   const uint32_t nowMs = _config.nowMs != nullptr ? _nowMs() : 0;
-  const uint32_t budgetMs = compatibilityProfileBudgetMs(_config.i2cTimeoutMs);
+  const uint32_t budgetMs =
+      compatibilityProfileBudgetMs(_config.i2cTimeoutMs, _config.clockStepMs);
   OperationToken token;
   Status st = startApplyProfile(profileFromConfig(_config), nowMs, nowMs + budgetMs, token);
   if (st.code != Err::IN_PROGRESS) {
@@ -2224,7 +2299,7 @@ Status ADS1115::_runCompatibilityOperation(OperationToken token) {
   while (_jobActive) {
     const uint32_t nowMs = hasClock ? _nowMs() : 0U;
     if (nowMs == lastNowMs) {
-      if (++sameTickPolls >= kMaxSameTickPolls) {
+      if (++sameTickPolls >= kMaxSameTickPolls * _config.clockStepMs) {
         const Status stalled = Status::Error(Err::CLOCK_STALLED,
                                              "Timebase did not advance",
                                              static_cast<int32_t>(sameTickPolls));
@@ -2294,8 +2369,7 @@ float ADS1115::getLsbVoltage() const {
 }
 
 uint32_t ADS1115::getConversionTimeMs() const {
-  const uint32_t conversionUs = worstCaseConversionTimeUs(_config.dataRate);
-  return conversionUs == 0 ? 0 : (conversionUs + 999UL) / 1000UL;
+  return conversionWaitMs(_config.dataRate, _config.clockStepMs);
 }
 
 Status ADS1115::_jobBusyStatus() const {
@@ -2340,6 +2414,7 @@ PollResult ADS1115::_finishOperation(const Status& status, OperationState state,
   _terminalResult.kind = _operationKind;
   _terminalResult.state = state;
   _terminalResult.status = status;
+  _terminalResult.laterStatus = _laterStatus;
   _terminalResult.sampleValid = sampleValid;
   _terminalResult.hardwareStateUncertain =
       _configurationState == ConfigurationState::UNKNOWN || _hardwareConfigDirty;
@@ -2350,8 +2425,10 @@ PollResult ADS1115::_finishOperation(const Status& status, OperationState state,
   return _pollResult(status, transactionsUsed);
 }
 
-bool ADS1115::_deadlineReached(uint32_t nowMs) const {
-  return static_cast<int32_t>(nowMs - _operationDeadlineMs) >= 0;
+void ADS1115::_noteLaterStatus(const Status& later) {
+  if (_laterStatus.ok() && later.code != _abandonStatus.code) {
+    _laterStatus = later;
+  }
 }
 
 bool ADS1115::_singleShotMayBeActive() const {
@@ -2390,15 +2467,17 @@ void ADS1115::_resetOperationScratch() {
   _channelRequest = ChannelRequest{};
   _jobStartWriteAttempted = false;
   _jobAnyWriteConfirmed = false;
-  _jobNextReadyPollMs = 0;
+  _jobWaitStartMs = 0;
   _jobWaitDurationMs = 0;
   _jobWaitStartPending = false;
   _shutdownWaitForIdle = false;
   _resumeApplyAfterIdle = false;
   _abandonStatus = Status::Ok();
+  _laterStatus = Status::Ok();
   _abandonTerminalState = OperationState::FAILED;
   _abandonWaitStartPending = false;
-  _abandonWaitUntilMs = 0;
+  _abandonWaitStartMs = 0;
+  _abandonWaitDurationMs = 0;
   _workingSample = SampleResult{};
 }
 
@@ -2638,7 +2717,8 @@ void ADS1115::_restartContinuousTiming(uint32_t minimumLeadMs) {
   } else {
     // Without a hook, credit only time already observed by service().
     const uint32_t observedMs = _config.nowMs != nullptr ? nowMs : _lastServiceMs;
-    const uint32_t elapsedMs = _conversionStartMsValid ? observedMs - _conversionStartMs : 0U;
+    const uint32_t elapsedMs = _conversionStartMsValid
+                                   ? elapsedSince(observedMs, _conversionStartMs) : 0U;
     const uint32_t remainingMs = _continuousLeadMs - std::min(_continuousLeadMs, elapsedMs);
     _continuousLeadMs = std::max(remainingMs, minimumLeadMs);
   }

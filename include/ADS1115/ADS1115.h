@@ -133,6 +133,10 @@ struct OperationResult {
   bool sampleValid = false; ///< True only when sample contains a publishable read
   bool hardwareStateUncertain = false; ///< Hardware effects may be partial/unknown
   SampleResult sample{}; ///< Atomic sample; meaningful only when sampleValid is true
+
+  /// First later failure while the quiet interval after status ran: TIMEOUT,
+  /// CANCELLED or CLOCK_STALLED. OK when there was none.
+  Status laterStatus = Status::Ok();
 };
 
 /// @brief State of the optional poll-chunked job executor.
@@ -236,7 +240,34 @@ struct SettingsSnapshot {
 ///
 /// The Config/begin/direct-setter surface is retained for compatibility and
 /// diagnostics. Those methods can perform multiple synchronous transfers and
-/// are not the production shared-bus ownership model.
+/// are not the production shared-bus ownership model. A direct call without its
+/// own time limit takes at most its transaction count times Config::i2cTimeoutMs,
+/// plus the time by which the transport adapter can pass its limit.
+///
+/// Calls that write to the chip. All registers are volatile: there is no wear,
+/// no write limit and no permanent function. A power cycle restores the reset
+/// values. A failed write has an unknown effect, see hardwareConfigDirty().
+/// Every other public call writes nothing.
+///
+/// | Call | Writes | Undo |
+/// | --- | --- | --- |
+/// | begin() | Stops a running conversion, then thresholds and CONFIG | begin() with other settings |
+/// | recover() | Stops a running conversion, then the desired thresholds and CONFIG | Not needed, it restores |
+/// | shutdown() | CONFIG with single-shot idle | setMode() or an apply |
+/// | poll(), service(), tick() | The writes of the active operation, listed at its start call | See the start call |
+/// | pollSingleShot(), pollApplyConfig() | As poll() for their own operation | See the start call |
+/// | startInitialize(), startRecover() | Later by poll(): as begin() and recover() | As begin() |
+/// | startApplyProfile(), startApplyConfigJob() | Later by poll(): stop if needed, thresholds, CONFIG | Apply the old profile |
+/// | startRead(), startSingleShot() | Later by poll(): CONFIG with OS, MUX and PGA of the request | Next read or apply |
+/// | startShutdown() | Later by poll(): CONFIG with single-shot idle | An apply |
+/// | startConversion() | CONFIG with OS and MUX | Next start or apply |
+/// | readBlocking(), readBlockingVoltage() | CONFIG with OS | Next start or apply |
+/// | setMux(), setGain(), setDataRate(), setMode() | CONFIG | The same call with the old value |
+/// | writeConfig() | CONFIG | writeConfig() with the old value |
+/// | setThresholds() | Both threshold registers | setThresholds() with the old values |
+/// | setComparatorMode(), setComparatorPolarity(), setComparatorLatch(), setComparatorQueue(), disableComparator() | CONFIG | The setter with the old value |
+/// | enableConversionReadyPin() | Both threshold registers and CONFIG | setThresholds() and the comparator setters |
+/// | writeRegister16(), writeRegister() | The given register, without checks | recover() |
 class ADS1115 {
 public:
   ADS1115() = default;
@@ -264,7 +295,8 @@ public:
   /// @param nowMs Current owner monotonic time.
   /// @param deadlineMs Absolute wrap-safe deadline in the same time domain;
   ///        it must be in the future by no more than INT32_MAX milliseconds.
-  /// @param[out] token Nonzero operation identity on acceptance.
+  /// @param[out] token Nonzero operation identity on acceptance, otherwise zero.
+  ///        This holds for every start call.
   /// Requires a valid binding but does not require prior initialization.
   /// @return IN_PROGRESS when scheduled; NOT_INITIALIZED when unbound; BUSY for
   /// active/pending work; or INVALID_PARAM for an invalid deadline.
@@ -330,6 +362,12 @@ public:
   /// A reconciliation wait may outlive the original operation deadline. Inspect
   /// done, keep polling until terminal, then consume the matching result token;
   /// an error status alone does not mean that cleanup is complete.
+  /// The first poll at or after the deadline starts no transfer. A running
+  /// callback cannot be stopped, so an operation can pass its deadline by the
+  /// longest time of one transfer, which the transport adapter states.
+  /// The time limit counts from the start call. A nowMs up to 60 s older than
+  /// the start counts as no time passed. The first poll may come at most 49.7
+  /// days minus 60 s after the start, later the 32-bit time repeats.
   /// @param nowMs Current time in the operation's original time domain.
   /// @param maxTransactions Callback budget, clamped to three and to the whole
   ///        milliseconds remaining before the deadline; zero is bus-silent.
@@ -346,6 +384,7 @@ public:
   /// VERIFIED/clean state. A cancellation during existing reconciliation leaves
   /// the original failure and terminal disposition unchanged; the returned
   /// RECONCILIATION_REQUIRED reports pending cleanup, not a replacement error.
+  /// OperationResult::laterStatus then reports CANCELLED.
   /// The quiet interval uses the conservative 8-SPS bound when trust is unknown.
   /// It cannot stop unexpectedly continuous hardware. If conversion uncertainty
   /// persists at terminal completion, consume the result and explicitly recover,
@@ -382,6 +421,8 @@ public:
   /// reconciliation active, continue poll() with advancing time in the original
   /// domain (zero at start without a clock) and consume activeOperationToken().
   /// Config::cooperativeYield is called between synchronous polls.
+  /// Longest time: 10 * i2cTimeoutMs + 288 ms with a 1-ms clock step, plus the
+  /// longest time of one transfer.
   /// @param config Transport callbacks, device address, timing, and conversion settings.
   /// @return OK when the complete profile is verified; INVALID_CONFIG for invalid
   /// settings or a missing required clock; BUSY for an active operation, pending
@@ -411,6 +452,8 @@ public:
   /// INVALID_CONFIG and requires explicit owner poll() reconciliation.
   /// Otherwise performs one CONFIG write and one or more bounded readiness
   /// readbacks; Config::cooperativeYield is called between timed polls.
+  /// Longest time: 3 * i2cTimeoutMs + 160 ms with a 1-ms clock step, plus 140 ms
+  /// quiet interval after a failure and the longest time of one transfer.
   /// @return Final shutdown status or a bounded config/timeout/stalled-clock
   /// status. Post-write failure can require owner poll() reconciliation before
   /// another operation is accepted.
@@ -472,11 +515,22 @@ public:
   /// with an active operation, and a stopped clock returns CLOCK_STALLED.
   /// Continue unfinished work with advancing owner poll() time in the original
   /// domain and consume activeOperationToken(), as described by begin().
+  /// Success ends in VERIFIED with the desired mode, so a continuous profile
+  /// converts again. The longest time is that of begin().
   /// @return OK after verified replay; NOT_INITIALIZED when unbound; BUSY for
   /// active/pending work or a tracked direct conversion; otherwise validation,
   /// transport/readback, INVALID_CONFIG, TIMEOUT, CLOCK_STALLED, or INDETERMINATE
   /// status with the original transport detail preserved.
   Status recover();
+
+  /// Report that the chip may have lost or changed its settings, without I2C.
+  /// Call it after a power loss, brown-out or reset of the chip, also after a
+  /// general call reset by another bus user. Trust becomes UNKNOWN, a waiting
+  /// value is dropped and hardwareConfigDirty() reports CONFIG_UNKNOWN. Typed
+  /// reads and direct starts are refused until recover(), startRecover() or an
+  /// apply succeeds. The desired profile, counters and an unread result stay.
+  /// @return OK; NOT_INITIALIZED when unbound; BUSY during an active operation.
+  Status invalidateDeviceState();
 
   /// Populate a snapshot of cached configuration and runtime state without I2C.
   /// @param[out] out Snapshot to fill
@@ -578,12 +632,16 @@ public:
   /// returns READBACK_MISMATCH with the observed register in Status::detail,
   /// dirties trust, and requires explicit recovery. While conversion state is
   /// uncertain, later readiness calls return CONFIG_UNKNOWN without I2C.
+  /// A device that stays busy one interval plus the 8-SPS interval (150 ms at
+  /// 128 SPS) after the start returns TIMEOUT and also requires recovery.
+  /// After a failed conversion read, readiness asks the device again, or waits
+  /// one period in continuous mode.
   /// Requires a time source: either Config::nowMs, or an external
   /// tick(nowMs)/service(nowMs) timebase. Without one the elapsed interval stays
   /// zero and readiness never becomes true.
   /// Transaction count: zero when the cached, timing, or ALERT path is enough;
   /// otherwise one CONFIG read in single-shot OS-bit polling.
-  /// @param[out] ready true when conversion data can be read
+  /// @param[out] ready true when conversion data can be read; false on any error
   /// @return Status from the readiness path
   Status readConversionReady(bool& ready);
 
@@ -629,11 +687,13 @@ public:
   /// worst-case conversion interval (rounded up to milliseconds) until the
   /// deadline. Worst-case wall time is bounded by timeoutMs plus
   /// bus-silent post-callback reconciliation after an ambiguous start.
+  /// If the clock stalls after another failure, the call returns that first
+  /// failure and OperationResult::laterStatus reports CLOCK_STALLED.
   /// A timeout or stalled clock can leave post-write reconciliation active;
   /// while operationState() is RECONCILING, drive poll() with advancing time and
   /// consume the terminal result through activeOperationToken(). The stopped-
-  /// clock guard permits 100000 same-tick polls, suitable for an approximately
-  /// one-millisecond monotonic source but not a substitute for a real deadline.
+  /// clock guard permits 100000 same-tick polls per millisecond of
+  /// Config::clockStepMs. It is not a substitute for a real deadline.
   /// @param[out] out Signed conversion code.
   /// @param timeoutMs Maximum wait in milliseconds.
   /// @return OK on success; NOT_INITIALIZED, INVALID_CONFIG for a missing clock,
@@ -928,6 +988,7 @@ public:
   /// Performs a full verified apply: six callbacks normally, or up to eight plus
   /// idle-readiness polls and the conservative 140-ms wait when reconciling active
   /// hardware. Success commits the desired profile with VERIFIED trust.
+  /// The longest time is that of begin().
   /// Timed waits require Config::nowMs. Missing or stalled clocks and unfinished
   /// reconciliation have the same owner poll()/token cleanup contract as recover().
   /// @return OK after verification; otherwise initialization/busy, validation,
@@ -999,7 +1060,7 @@ private:
                                 uint8_t transactionsUsed);
   Status _beginOperation(OperationKind kind, uint32_t nowMs, uint32_t deadlineMs,
                          OperationToken& token);
-  bool _deadlineReached(uint32_t nowMs) const;
+  void _noteLaterStatus(const Status& later);
   bool _singleShotMayBeActive() const;
   bool _modeWriteMayStillConvert() const;
   DataRate _operationGuardDataRate() const;
@@ -1038,22 +1099,25 @@ private:
   ChannelRequest _channelRequest{};
   bool _jobStartWriteAttempted = false;
   bool _jobAnyWriteConfirmed = false;
-  uint32_t _jobNextReadyPollMs = 0;
+  uint32_t _jobWaitStartMs = 0;
   uint32_t _jobWaitDurationMs = 0;
   bool _jobWaitStartPending = false;
   bool _shutdownWaitForIdle = false;
   bool _resumeApplyAfterIdle = false;
   Status _abandonStatus = Status::Ok();
+  Status _laterStatus = Status::Ok();
   OperationState _abandonTerminalState = OperationState::FAILED;
   bool _abandonWaitStartPending = false;
-  uint32_t _abandonWaitUntilMs = 0;
+  uint32_t _abandonWaitStartMs = 0;
+  uint32_t _abandonWaitDurationMs = 0;
 
   // === Owner Operation State ===
   OperationKind _operationKind = OperationKind::NONE;
   OperationState _operationState = OperationState::IDLE;
   OperationToken _operationToken{};
   uint32_t _nextOperationToken = 1;
-  uint32_t _operationDeadlineMs = 0;
+  uint32_t _operationStartMs = 0;
+  uint32_t _operationLimitMs = 0;
   uint32_t _pollNowMs = 0;
   uint32_t _activeTransferTimeoutMs = 0;
   bool _terminalResultAvailable = false;

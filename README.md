@@ -296,6 +296,18 @@ poll boundary and the remaining timeout is divided conservatively between the
 callbacks. Use a budget of one when the system requires one-transfer scheduling
 or wants to make unused callback time available to a later scheduler cycle.
 
+The time limit counts from the start call. The first poll at or after it ends
+the operation, and a poll with a time up to 60 s older than the start counts
+as no time passed. The first poll may come at most 49.7 days minus 60 s after
+the start, because the 32-bit time repeats. A running callback cannot be
+stopped, so an operation can pass its deadline by the longest time of one
+transfer.
+
+Set `DriverConfig::clockStepMs` (or `Config::clockStepMs`) when the owner clock
+advances in larger steps than 1 ms, for example to 10 for a 100-Hz tick. Every
+conversion wait then lasts whole steps that cover the slowest conversion, plus
+one step.
+
 Size every operation deadline for all possible callbacks in the table plus
 owner scheduling jitter. `operationDeadlineMs()` helps with conversion time,
 but the application must add callback and scheduling allowance for initialize,
@@ -344,7 +356,8 @@ capture/completion timestamp and freshness policy.
 - New reads and configuration mutations remain blocked during reconciliation.
 - The abandoned conversion is never published or reused for another MUX.
 - If the start callback already returned an ambiguous transport failure, that
-  original failure remains the terminal result.
+  original failure remains the terminal result. `OperationResult::laterStatus`
+  reports the first later one: `TIMEOUT`, `CANCELLED` or `CLOCK_STALLED`.
 
 When configuration is untrusted, the quiet interval uses the slowest 8-SPS
 conversion bound (140 ms). Waiting alone cannot stop an unexpectedly continuous
@@ -431,6 +444,14 @@ The affected address remains available through
 `SettingsSnapshot::hardwareConfigDirtyAddress`. Only a complete verified replay
 clears the dirty state.
 
+Call `invalidateDeviceState()` when the application knows that the chip may have
+lost its settings: after a brown-out or power cycle of its supply, or after
+another bus user sent a general call reset. The driver cannot see such a restart
+by itself, a restarted chip still answers with its reset values. The call sends
+nothing. Typed reads and direct starts are refused until a successful recovery
+or apply. A driver object that was bound after a restart of the host knows
+nothing about the chip until `begin()` or `startInitialize()` succeeds.
+
 ## Migrating From 1.x And Advanced Diagnostics
 
 Version 2 retains the 1.x API for migration, bring-up and service tools.
@@ -468,6 +489,9 @@ driver confirmed completion, call `readConversionReady()` and wait for `OK`
 with `ready=true` before starting again. The bypass preserves the original
 start time. Reading the conversion register alone cannot prove the ADC is
 idle. If the driver had already reported ready, no second check is needed.
+After a failed read the next readiness check asks the chip again.
+A chip that stays busy one interval plus the 8-SPS interval after a direct start
+gives `TIMEOUT` and needs recovery.
 
 Status enum values from 1.x retain their numeric values. New 2.0 values are
 appended: `CANCELLED`, `CONFIG_UNKNOWN`, `RESULT_NOT_AVAILABLE`,
@@ -484,6 +508,32 @@ configuration-trust behavior changed.
 | `examples/esp_idf/basic/` | Native IDF `app_main`, `i2c_master`, fixed-buffer diagnostic CLI, `esp_timer`, and FreeRTOS integration. | Externally serialized demo with coarse `esp_err_t` mapping; it does not include a shared-bus mutex. |
 
 `examples/common/` is example-only glue and is not part of the library.
+
+## Chip Functions
+
+Sections of TI SBAS444E and the calls for them. The header table at the
+`ADS1115` class lists all calls that write. `tools/check_driver_tables.py`
+compares both tables with the code.
+
+| Section | Chip function | Calls |
+| --- | --- | --- |
+| §7.3.1 | Input multiplexer, 8 selections | `startRead()`, `setMux()`, `startConversion()` |
+| §7.3.3 | Full-scale range, 6 ranges | `startRead()`, `setGain()`, `rawToMicrovolts()`, `rawToVoltage()`, `getLsbVoltage()` |
+| §7.3.6 | Data rate, 8 rates, 10 percent tolerance | `startApplyProfile()`, `setDataRate()`, `worstCaseConversionTimeUs()`, `getConversionTimeMs()` |
+| §7.3.7 | Comparator: mode, polarity, latch, queue, thresholds | `startApplyProfile()`, `setComparatorMode()`, `setComparatorPolarity()`, `setComparatorLatch()`, `setComparatorQueue()`, `disableComparator()`, `setThresholds()`, `getThresholds()` |
+| §7.3.7 | Clear a latched ALERT/RDY by reading the conversion data | `startRead()`, `readRaw()`, `readLatestRaw()` |
+| §7.3.8 | Conversion-ready output | `startApplyProfile()`, `enableConversionReadyPin()`, `readConversionReady()` |
+| §7.3.9 | SMBus alert response | No call: it needs a read without a register pointer, which the transport callbacks do not offer. |
+| §7.4.1 | Reset by general call 06h | No call: it resets every device on the bus that supports it, so the bus owner sends it. Call `invalidateDeviceState()` afterwards. |
+| §7.4.1 | Power-up reset | No call: the application waits about 50 us (§10.1) and then calls `begin()` or `startInitialize()`. |
+| §7.4.2.1 | Single-shot conversion and power-down | `startRead()`, `startConversion()`, `readBlocking()`, `startShutdown()`, `shutdown()` |
+| §7.4.2.2 | Continuous conversion | `startApplyProfile()`, `setMode()`, `readRaw()`, `readLatestRaw()` |
+| §7.5.1 | Interface reset after 25 ms of bus idle | No call: the chip does this alone. Every transfer selects its register again, so the driver needs no action. |
+| §7.5.1.1 | Four addresses, sampled continuously | `bind()`, `begin()` |
+| §7.5.1.3 | High-speed mode | No call: the controller sends the code 00001xxx before the address, so this belongs to the bus driver. |
+| §7.5.4 | Two's complement output code | `takeResult()`, `readRaw()`, `rawToMicrovolts()` |
+| §8.1.1 | Address pointer | `readRegister16()`, `writeRegister16()` |
+| §8.1.3 | Operational status bit | `poll()`, `readConversionReady()`, `readConfig()`, `writeConfig()` |
 
 ## Resource, Threading, And Electrical Contracts
 
@@ -553,6 +603,7 @@ python tools/check_core_timing_guard.py
 python scripts/generate_version.py check
 python -m platformio test -e native
 python tools/check_cli_contract.py
+python tools/check_driver_tables.py
 python tools/check_idf_example_contract.py
 python tools/run_i2c_hil.py --parser-test
 python tools/run_i2c_hil.py --dry-run --address 0x48 --address 0x49 --suite targeted
