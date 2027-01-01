@@ -52,7 +52,7 @@ Dates follow the [published GitHub releases](https://github.com/janhavelka/ADS11
   changes preserve time already measured by `service()` or `tick()`.
 - Direct single-shot `readLatestRaw()` preserves active timing so ordinary
   readiness polling can confirm completion and allow the next start.
-- The Arduino owner example now supplies 400 kHz directly to `Wire.begin()`.
+- The Arduino owner example now gives the clock directly to `Wire.begin()`.
   Changing the clock before the first device handle exists can fail on
   Arduino-ESP32 3.3.11. The example also keeps the repeated-start transfer
   together so Wire can release its lock after the read.

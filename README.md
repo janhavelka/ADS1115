@@ -121,10 +121,10 @@ NACK to avoid reconciliation.
 
 Transport callbacks must serialize the shared bus and honor the supplied
 timeout. The Arduino example in `examples/02_owner_safe_poll/main.cpp`
-runs at most one I2C callback per pass. It subtracts mutex wait time from
-the callback budget before setting the Wire timeout. On ESP32 a pointer
-write with `endTransmission(false)` and the following `requestFrom()` form
-one combined transfer. Serialize all access to the same Wire instance and
+runs at most one I2C callback per pass and subtracts the wait for its mutex
+from the limit of the transfer. The callbacks for Arduino and ESP-IDF are in
+`examples/common/Ads1115Bus.h`, on top of the shared bus class in
+`examples/common/testkit/`. Serialize all access to the same I2C controller and
 verify the complete callback latency on the target.
 
 ```cpp
@@ -549,7 +549,7 @@ configuration-trust behavior changed.
 
 | Example | Intent | Limits |
 | --- | --- | --- |
-| `examples/02_owner_safe_poll/` | Production ownership pattern: static mutex, shared-bus timeout enforcement, tokened operations, one callback per scheduler pass, and two bounded owner-driven recovery attempts before failure is latched. It takes the Wire result mapping from `examples/common/I2cTransport.h`. | Example pins, recovery policy, and sample channel meaning must be replaced by the product profile. |
+| `examples/02_owner_safe_poll/` | Production ownership pattern: static mutex, shared-bus timeout enforcement, tokened operations, one callback per scheduler pass, and two bounded owner-driven recovery attempts before failure is latched. | Example pins, recovery policy, and sample channel meaning must be replaced by the product profile. |
 | `examples/01_basic_bringup_cli/` | The diagnostic Arduino bring-up CLI and HIL console, including `own ...` commands for exercising the owner lifecycle. | It has no shared-bus mutex and it is not a production bus manager. |
 | `examples/esp_idf/basic/` | Native IDF `app_main`, `i2c_master`, fixed-buffer diagnostic CLI, `esp_timer`, and FreeRTOS integration. | Externally serialized demo with coarse `esp_err_t` mapping; it does not include a shared-bus mutex. |
 

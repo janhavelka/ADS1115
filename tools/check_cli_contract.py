@@ -60,13 +60,9 @@ def main() -> int:
     hil_runner_text = hil_runner.read_text(encoding="utf-8", errors="replace")
     readme = (ROOT / "README.md").read_text(encoding="utf-8", errors="replace")
 
-    # The native test covers the result mapping of I2cTransport.h only.
     owner = owner_main.read_text(encoding="utf-8", errors="replace")
-    ends = owner.count("endTransmission(")
-    if ends == 0 or ends != len(
-        re.findall(r"\btransport::mapWireStatus\(\s*owner\.wire->endTransmission\(", owner)
-    ):
-        fail("the owner example must map each Wire result with transport::mapWireStatus()")
+    if "ads1115_bus::connect(" not in owner or re.search(r"\bWire\.(?!h>)", owner):
+        fail("the owner example must use the shared bus through ads1115_bus::connect()")
 
     process_start = text.find("void processCommand(")
     setup_start = text.find("\nvoid setup()", process_start)

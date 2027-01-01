@@ -11,15 +11,14 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 
-#include "examples/common/I2cTransport.h"
-
 #include "ADS1115/ADS1115.h"
+
+#include "../common/Ads1115Bus.h"
+#include "../common/BoardConfig.h"
+#include "../common/testkit/testkit_i2c_port.h"
 
 namespace {
 
-constexpr int I2C_SDA = 8;
-constexpr int I2C_SCL = 9;
-constexpr uint32_t I2C_CLOCK_HZ = 400000;
 constexpr uint32_t TRANSFER_TIMEOUT_MS = 20;
 constexpr uint32_t OWNER_SCHEDULING_MARGIN_MS = 5;
 // Start write, initial OS read, one bounded OS retry, and conversion read.
@@ -30,121 +29,52 @@ constexpr uint32_t SAMPLE_INTERVAL_MS = 1000;
 constexpr uint32_t PROFILE_DEADLINE_MS = 500;
 constexpr uint8_t MAX_RECOVERY_ATTEMPTS = 2;
 
-struct SharedBusOwner {
-  TwoWire* wire = nullptr;
-  SemaphoreHandle_t mutex = nullptr;
+/// The bus of all tasks of the application. The wait for the lock counts into the limit of the transfer.
+class SharedBus final : public testkit::I2cBus {
+ public:
+  bool begin() {
+    mutex_ = xSemaphoreCreateMutexStatic(&storage_);
+    return bus_.begin(board::I2C_SDA, board::I2C_SCL) == 0 && bus_.reset().ok();
+  }
+  testkit::I2cResult transfer(uint8_t address, const uint8_t* tx, size_t txSize, uint8_t* rx, size_t rxSize,
+                              uint32_t limitMs) override {
+    return locked(limitMs, [&](uint32_t leftMs) { return bus_.transfer(address, tx, txSize, rx, rxSize, leftMs); });
+  }
+  testkit::I2cResult probe(uint8_t address, uint32_t limitMs) override {
+    return locked(limitMs, [&](uint32_t leftMs) { return bus_.probe(address, leftMs); });
+  }
+  testkit::I2cReset reset(bool nineOnes = false) override {
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    const testkit::I2cReset result = bus_.reset(nineOnes);
+    xSemaphoreGive(mutex_);
+    return result;
+  }
+
+ private:
+  template <class Action>
+  testkit::I2cResult locked(uint32_t limitMs, Action&& action) {
+    testkit::I2cResult result;
+    result.cause = testkit::I2cCause::Timeout;
+    const uint32_t startedAtMs = millis();
+    if (xSemaphoreTake(mutex_, testkit::i2cTicks(limitMs, configTICK_RATE_HZ)) != pdTRUE) return result;
+    const uint32_t waitedMs = millis() - startedAtMs;
+    if (waitedMs < limitMs) result = action(limitMs - waitedMs);
+    xSemaphoreGive(mutex_);
+    return result;
+  }
+
+  testkit::BoardI2c bus_;
+  StaticSemaphore_t storage_;
+  SemaphoreHandle_t mutex_ = nullptr;
 };
 
-StaticSemaphore_t busMutexStorage;
-SharedBusOwner busOwner{&Wire, nullptr};
+SharedBus bus;
 ADS1115::ADS1115 adc;
 ADS1115::DeviceProfile profile;
 ADS1115::OperationToken activeToken;
 uint32_t nextSampleAtMs = 0;
 uint8_t recoveryAttempts = 0;
-
 bool failed = false;
-
-ADS1115::Status lockBus(SharedBusOwner& owner, uint32_t timeoutMs,
-                        uint32_t& remainingMs) {
-  remainingMs = 0;
-  if (owner.wire == nullptr || owner.mutex == nullptr || timeoutMs == 0) {
-    return ADS1115::Status::Error(ADS1115::Err::INVALID_CONFIG,
-                                  "Invalid shared-bus owner");
-  }
-
-  const uint32_t startedAtMs = millis();
-  TickType_t ticks = pdMS_TO_TICKS(timeoutMs);
-  if (ticks == 0) {
-    ticks = 1;
-  }
-  if (xSemaphoreTake(owner.mutex, ticks) != pdTRUE) {
-    return ADS1115::Status::Error(ADS1115::Err::I2C_TIMEOUT,
-                                  "Shared-bus lock timeout");
-  }
-
-  const uint32_t elapsedMs = millis() - startedAtMs;
-  if (elapsedMs >= timeoutMs) {
-    xSemaphoreGive(owner.mutex);
-    return ADS1115::Status::Error(ADS1115::Err::I2C_TIMEOUT,
-                                  "Shared-bus deadline exhausted");
-  }
-  remainingMs = timeoutMs - elapsedMs;
-  return ADS1115::Status::Ok();
-}
-
-struct ScopedBusUnlock {
-  explicit ScopedBusUnlock(SharedBusOwner& ownerIn) : owner(ownerIn) {}
-  ~ScopedBusUnlock() { xSemaphoreGive(owner.mutex); }
-  SharedBusOwner& owner;
-};
-
-ADS1115::Status ownerWrite(uint8_t address, const uint8_t* data, size_t length,
-                           uint32_t timeoutMs, void* user) {
-  if (data == nullptr || length == 0 || user == nullptr) {
-    return ADS1115::Status::Error(ADS1115::Err::INVALID_PARAM,
-                                  "Invalid write request");
-  }
-
-  SharedBusOwner& owner = *static_cast<SharedBusOwner*>(user);
-  uint32_t remainingMs = 0;
-  ADS1115::Status status = lockBus(owner, timeoutMs, remainingMs);
-  if (!status.ok()) {
-    return status;
-  }
-  ScopedBusUnlock unlock(owner);
-
-  owner.wire->setTimeOut(remainingMs);
-  owner.wire->beginTransmission(address);
-  if (owner.wire->write(data, length) != length) {
-    return ADS1115::Status::Error(ADS1115::Err::I2C_ERROR,
-                                  "Incomplete Wire write");
-  }
-  return transport::mapWireStatus(owner.wire->endTransmission(true));
-}
-
-ADS1115::Status ownerWriteRead(uint8_t address, const uint8_t* tx,
-                               size_t txLength, uint8_t* rx, size_t rxLength,
-                               uint32_t timeoutMs, void* user) {
-  if (tx == nullptr || txLength == 0 || rx == nullptr || rxLength == 0 ||
-      rxLength > UINT8_MAX || user == nullptr) {
-    return ADS1115::Status::Error(ADS1115::Err::INVALID_PARAM,
-                                  "Invalid write-read request");
-  }
-
-  SharedBusOwner& owner = *static_cast<SharedBusOwner*>(user);
-  uint32_t remainingMs = 0;
-  ADS1115::Status status = lockBus(owner, timeoutMs, remainingMs);
-  if (!status.ok()) {
-    return status;
-  }
-  ScopedBusUnlock unlock(owner);
-
-  owner.wire->setTimeOut(remainingMs);
-  owner.wire->beginTransmission(address);
-  if (owner.wire->write(tx, txLength) != txLength) {
-    return ADS1115::Status::Error(ADS1115::Err::I2C_ERROR,
-                                  "Incomplete Wire pointer write");
-  }
-  // ESP32 Wire stages the pointer and holds its lock until requestFrom()
-  // runs the combined transfer. Use the budget left by lockBus() for both.
-  status = transport::mapWireStatus(owner.wire->endTransmission(false));
-  if (!status.ok()) {
-    return status;
-  }
-
-  const size_t count = owner.wire->requestFrom(
-      address, static_cast<uint8_t>(rxLength));
-  if (count != rxLength) {
-    return ADS1115::Status::Error(ADS1115::Err::I2C_ERROR,
-                                  "Wire read length mismatch",
-                                  static_cast<int32_t>(count));
-  }
-  for (size_t i = 0; i < rxLength; ++i) {
-    rx[i] = static_cast<uint8_t>(owner.wire->read());
-  }
-  return ADS1115::Status::Ok();
-}
 
 void fail(const ADS1115::Status& status) {
   Serial.printf("ADS1115 error code=%u detail=%ld: %s\n",
@@ -238,19 +168,13 @@ void consumeTerminalResult(uint32_t nowMs) {
 
 void setup() {
   Serial.begin(115200);
-  // Configure the clock before the first device handle exists.
-  if (!Wire.begin(I2C_SDA, I2C_SCL, I2C_CLOCK_HZ)) {
-    fail(ADS1115::Status::Error(ADS1115::Err::I2C_BUS,
-                                "Wire initialization failed"));
+  if (!bus.begin()) {
+    fail(ADS1115::Status::Error(ADS1115::Err::I2C_BUS, "I2C bus did not start"));
     return;
   }
 
-  busOwner.mutex = xSemaphoreCreateMutexStatic(&busMutexStorage);
-
   ADS1115::DriverConfig driverConfig;
-  driverConfig.i2cWrite = ownerWrite;
-  driverConfig.i2cWriteRead = ownerWriteRead;
-  driverConfig.i2cUser = &busOwner;
+  ads1115_bus::connect(driverConfig, bus);
   driverConfig.transferTimeoutMs = TRANSFER_TIMEOUT_MS;
 
   profile.i2cAddress = 0x48;
