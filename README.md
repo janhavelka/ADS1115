@@ -64,12 +64,12 @@ Serialize all driver calls externally and keep them out of interrupt handlers.
   diagnostic surface
 - Typed comparator-disabled, threshold, and conversion-ready profiles
 - Partial/ambiguous write diagnostics and explicit configuration trust state
-- Native ESP-IDF component metadata and diagnostic example
+- ESP-IDF component metadata, and one diagnostic console for Arduino and ESP-IDF
 
 ## Scope And Project Status
 
 Both frameworks use the same core owner API. The Arduino owner loop shows
-shared-bus integration. The native ESP-IDF example provides a diagnostic CLI.
+shared-bus integration. The diagnostic console is one source for both.
 
 Production acquisition intentionally supports one single-shot request at a
 time, using CONFIG polling. Continuous acquisition and the legacy GPIO
@@ -550,10 +550,90 @@ configuration-trust behavior changed.
 | Example | Intent | Limits |
 | --- | --- | --- |
 | `examples/02_owner_safe_poll/` | Production ownership pattern: static mutex, shared-bus timeout enforcement, tokened operations, one callback per scheduler pass, and two bounded owner-driven recovery attempts before failure is latched. | Example pins, recovery policy, and sample channel meaning must be replaced by the product profile. |
-| `examples/01_basic_bringup_cli/` | The diagnostic Arduino bring-up CLI and HIL console, including `own ...` commands for exercising the owner lifecycle. | It has no shared-bus mutex and it is not a production bus manager. |
-| `examples/esp_idf/basic/` | Native IDF `app_main`, `i2c_master`, fixed-buffer diagnostic CLI, `esp_timer`, and FreeRTOS integration. | Externally serialized demo with coarse `esp_err_t` mapping; it does not include a shared-bus mutex. |
+| `examples/01_basic_bringup_cli/` | The diagnostic console on Arduino. | It is a diagnostic tool, not a production bus manager. It does not include a shared-bus mutex. |
+| `examples/esp_idf/basic/` | The same console on ESP-IDF. | The same. |
 
 `examples/common/` is example-only glue and is not part of the library.
+`examples/README.md` says how to start them.
+
+### Console commands
+
+The console reaches every call of the driver and every register. Commands of the
+classes `load` and `bus` act on something outside of the chip and run only with
+the last word `confirm`. A program can send the same commands as requests with a
+checksum. The native test compares this list with the console.
+
+<!-- commands: help of the console -->
+```text
+[console]
+  help [group|command]             - [cached] List commands or explain one
+  version                          - [cached] Library, commit, framework, board
+  status                           - [cached] Last known state of driver and job
+  result                           - [cached] End of the last command that was not cached
+  cancel                           - [cached] Stop the running job
+  color <on|off>                   - [cached] Colour of the text for people
+[measure]
+  read                             - [read] New conversion, wait for it (mode single)
+  read <count:1..10000>            - [read] New conversions, one row for each
+  start                            - [read] Start a conversion and do not wait
+  start <mux:0..7>                 - [setting] Switch the input and start. read and voltage then want recover
+  ready                            - [read] Is the conversion of start ready? failed: lost by an error
+  raw                              - [read] Read the code when it is ready
+  latest                           - [read] Read the data register, ready or not
+  voltage                          - [read] Read the voltage when it is ready (mode single)
+[chip]
+  init                             - [setting] Start the driver at the address of addr, default settings
+  config                           - [read] Read all settings from the chip
+  settings                         - [cached] Settings that the driver remembers, level at ALERT/RDY
+  timing                           - [cached] Times and step of the remembered settings
+  ch <ain:0..3>                    - [setting] Input AINx to GND
+  diff <pair:0..3>                 - [setting] Inputs 0: AIN0-AIN1, 1: 0-3, 2: 1-3, 3: 2-3
+  gain <0..5>                      - [setting] Range 0: 6.144, 1: 4.096, 2: 2.048 to 5: 0.256 V
+  rate <0..7>                      - [setting] Speed 0: 8, 1: 16 to 4: 128, 5: 250, 6: 475, 7: 860 SPS
+  mode <single|cont>               - [setting] Single conversions or one after the other
+  shutdown                         - [setting] Stop measuring, the chip sleeps in mode single
+  recover                          - [setting] Write the last wanted settings again and compare
+  invalidate                       - [setting] Tell the driver that the chip lost its settings
+  health                           - [cached] Counters and last errors of the driver
+[comparator]
+  comp                             - [read] Read the comparator settings from the chip
+  comp disable                     - [setting] Switch ALERT/RDY off
+  comp queue disable               - [setting] Switch ALERT/RDY off
+  comp queue <1|2|4> confirm       - [load] ALERT/RDY on after so many conversions
+  comp th <low:-32768..32767> <high:-32768..32767> confirm - [load] Limits as codes, low < high
+  comp mode <trad|window> confirm  - [load] Above high until below low, or outside
+  comp pol <low|high> confirm      - [load] Active level of ALERT/RDY
+  comp latch <0..1> confirm        - [load] 1: ALERT/RDY stays until data is read
+  comp rdy confirm                 - [load] ALERT/RDY shows the end of each conversion
+[registers]
+  reg <reg:0..3>                   - [read] Data, config, low limit, high limit
+  wreg <reg:1..3> <value:0..65535> confirm - [load] Raw write, after it the driver wants recover
+  config write <value:0..65535> confirm - [load] Config word that the driver takes over
+[bus]
+  scan                             - [read] Look for devices
+  probe                            - [read] Does the chip answer? It has no identity
+  probe <addr:0x08..0x77>          - [read] Does a device answer at this address?
+  addr                             - [cached] Selected address and the one in use
+  addr <addr:0x48..0x4B>           - [cached] Select the address for init and own bind
+  alert confirm                    - [bus] Ask who holds ALERT (SMBus)
+  busreset confirm                 - [bus] General call reset
+  busrecover confirm               - [bus] Free a stuck bus
+[owner]
+  own                              - [cached] State of the operations that own poll moves on
+  own bind                         - [setting] Bind to the address of addr, without clock and transfer
+  own init                         - [setting] Write and compare the settings
+  own apply                        - [setting] Write the last good settings again
+  own recover                      - [setting] Write the last wanted settings again
+  own shutdown                     - [setting] Stop measuring
+  own read <ain:0..3>              - [setting] Switch to AINx and read once
+  own poll <transfers:0..255>      - [setting] Move it on, at most 3 at a time
+  own unbind                       - [setting] Forget chip and settings, no transfer
+[tests]
+  stress <count:1..100000>         - [read] Many reads, one row for 100
+  selftest                         - [setting] All kinds of calls, ALERT/RDY off meanwhile
+```
+
+Second names: `ver`, `readv`, `poll`, `begin`, `cfg`, `drv`, `state`.
 
 ## Chip Functions
 
@@ -615,7 +695,8 @@ compares both tables with the code.
 ## Validation And Reproducibility
 
 Check the [CI runs](https://github.com/janhavelka/ADS1115/actions/workflows/ci.yml)
-for the exact revision you plan to use. The workflow covers native tests,
+for the exact revision you plan to use. The workflow covers native tests of
+the driver and of the shipped console with a model of the chip,
 four Arduino firmware builds, two native ESP-IDF targets, documentation and
 package validation.
 
@@ -650,7 +731,8 @@ Run these checks from the repository root.
 ```bash
 python tools/check_core_timing_guard.py
 python scripts/generate_version.py check
-python -m platformio test -e native
+python -m platformio test -e native -e native_console
+python tools/testkit/check_copy.py
 python tools/check_cli_contract.py
 python tools/check_driver_tables.py
 python tools/check_idf_example_contract.py
@@ -668,7 +750,8 @@ idf.py -C examples/esp_idf/basic set-target esp32s2 build
 
 PlatformIO package validation uses an explicit release allow-list, verifies
 that the tracked generated `Version.h` is present, unpacks the archive, and
-compiles the packed core with host C++11. Repository-only CI, test, tool, and
+compiles the packed core with host C++11 and the packed console with C++17.
+Repository-only CI, test, tool, and
 reference files remain outside the consumer archive.
 
 For board qualification, use the evidence checklist in [`docs/OPEN_ITEMS.md`](docs/OPEN_ITEMS.md) and the procedure in

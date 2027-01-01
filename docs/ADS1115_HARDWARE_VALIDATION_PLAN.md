@@ -26,8 +26,8 @@ Use `docs/ADS1115_HARDWARE_VALIDATION_RESULTS_TEMPLATE.md`. At minimum record:
   commands;
 - for Arduino, the pioarduino release from the build log and the Arduino-ESP32
   and bundled ESP-IDF versions from the running CLI's `version` command;
-- for native ESP-IDF, the output of `idf.py --version` and the running
-  firmware's library version;
+- for native ESP-IDF, the output of `idf.py --version` and of `version` on the
+  running firmware;
 - ESP32 board/revision, ADS1115 module/revision, address strap, VDD, bus speed,
   pull-ups, wiring, ambient conditions, and instrument identifiers;
 - externally serialized bus owner, transfer timeout, locking, recovery policy,
@@ -49,16 +49,14 @@ On Windows, use `.\scripts\pio.cmd run -e <environment>` for PlatformIO
 commands as required by the repository workflow.
 
 Use a clean checkout and verify that the flashed image matches the intended
-commit. Arduino builds report the Git revision and working-tree status.
-Native ESP-IDF builds can report `unknown` for library Git metadata, and the
-library timestamp defaults to `unknown` without `SOURCE_DATE_EPOCH`. In those
-cases link the clean checkout, build log, image hash and flash log in the
-results. Keep dirty or untraceable runs for diagnostics only.
+commit. The console shows commit and working-tree status on both frameworks at
+the start and with `version`. A build from a package without Git shows `unknown`.
+Then link the clean checkout, build log, image hash and flash log in the results.
+Keep dirty or untraceable runs for diagnostics only.
 
 ## Digital CLI Runs
 
-The Arduino diagnostic CLI is an operator surface, not a production bus
-manager. First validate the runner without hardware:
+The diagnostic console is an operator surface, not a production bus manager. First validate the runner without hardware:
 
 ```text
 python tools/run_i2c_hil.py --parser-test
@@ -167,22 +165,20 @@ and compact build/flash/monitor outcomes. Retain only small physical references
 needed to support electrical claims. CI builds and Arduino runs do not
 substitute for these physical native-IDF runs.
 
-## Arduino missing-address diagnostic
+## Missing-address diagnostic
 
-1. Record a known populated address. Finish any pending operation, then use
-   `own bind <address>` with a verified empty address in `0x48` through `0x4B`.
-   Binding is bus-silent. Check the bound address with `own`. The `addr`
-   command shows `NONE` for the initialized driver until initialization succeeds.
+1. Record a known populated address. Select a verified empty address, for example
+   with `addr 0x4B`, and use `own bind`. Both are bus-silent. `addr` shows the
+   selected address and the one in use.
 2. Run `own init` and poll to completion. Record the transport result. After
    failed initialization, `own read 0` should return `NOT_INITIALIZED` without
    accessing the bus. Run `own recover` and poll to completion.
-3. Bind the populated address again. Initialize and verify a successful
+3. Select the populated address and bind again. Initialize and verify a successful
    `own read 0`, polling each operation to completion.
 
-For each accepted operation, repeat `own poll 255` until `Done: YES`. The
-driver allows at most three callbacks per poll. Poll promptly within the
-CLI's five-second deadline and continue through any reconciliation after
-timeout. The CLI consumes and prints the terminal result automatically.
+For each accepted operation, repeat `own poll 255` until the operation says its
+end. The driver allows at most three callbacks per poll. The console takes and
+shows the result by itself, `cancel` ends an operation at any time.
 Keep this trace separate from healthy soak counters. A target that never
 initialized remains `UNINIT` and cannot demonstrate a READY-to-OFFLINE
 transition after unplugging.

@@ -4,72 +4,14 @@
 #include <unity.h>
 #include <cstring>
 #include <type_traits>
-#include <Wire.h>
-
-TwoWire Wire;
-#define ARDUINO_ARCH_ESP32 1
-#include "common/I2cTransport.h"
-#undef ARDUINO_ARCH_ESP32
 
 #define private public
 #include "ADS1115/ADS1115.h"
 #undef private
 
-using namespace ADS1115;
+#include "../FakeAds1115.h"
 
 namespace {
-
-struct FakeBus {
-  Status writeStatus = Status::Ok();
-  Status readStatus = Status::Ok();
-  Status failWriteStatus = Status::Error(Err::I2C_ERROR, "forced write failure", -1);
-  Status failReadStatus = Status::Error(Err::I2C_ERROR, "forced read failure", -1);
-  uint16_t reg[4] = {
-    cmd::CONVERSION_DEFAULT,
-    cmd::CONFIG_DEFAULT,
-    cmd::LO_THRESH_DEFAULT,
-    cmd::HI_THRESH_DEFAULT
-  };
-  uint32_t nowMs = 1234;
-  uint32_t writeCalls = 0;
-  uint32_t readCalls = 0;
-  uint32_t yieldCalls = 0;
-  uint32_t failWriteOnCall = 0;
-  uint32_t failReadOnCall = 0;
-  bool applyFailedWrite = false;
-  uint32_t writeAdvanceMs = 0;
-  uint32_t readAdvanceMs = 0;
-  uint32_t yieldAdvanceAfterCalls = 0;
-  uint32_t lastWriteTimeoutMs = 0;
-  uint32_t lastReadTimeoutMs = 0;
-  uint16_t configReadOrMask = 0;
-  uint16_t configReadXorMask = 0;
-  uint16_t readOrMask[4] = {0, 0, 0, 0};
-  uint16_t readXorMask[4] = {0, 0, 0, 0};
-  uint8_t lastWriteReg = 0xFF;
-  uint16_t lastWriteValue = 0;
-  uint8_t expectedAddress = 0;
-  uint8_t lastWriteAddress = 0;
-  uint8_t lastReadAddress = 0;
-  bool gpioLevel = true;
-  bool modelConversionState = false;
-  bool modeledConversionActive = false;
-  bool modeledStopAfterConversion = false;
-  uint32_t modeledConversionCompleteMs = 0;
-  int16_t tracedLow[8] = {};
-  int16_t tracedHigh[8] = {};
-  uint8_t tracedPairs = 0;
-  uint32_t generalCalls = 0;
-  uint32_t alertReads = 0;
-  uint8_t alertAnswer = 0;
-  uint32_t lastAlertTimeoutMs = 0;
-  uint32_t unusableComparatorStates = 0;  // Queue on with a pair that is not legal.
-  uint32_t transfers = 0;
-  uint32_t faultOnTransfer = 0;
-  uint8_t faultKind = 0;  // See TransferFault.
-};
-
-enum TransferFault : uint8_t { NO_FAULT, ADDRESS_NACK, TIMEOUT_LOST, TIMEOUT_APPLIED, WRONG_DATA };
 
 static_assert(!std::is_copy_constructible<ADS1115::ADS1115>::value,
               "ADS1115 driver instances must not be copy constructible");
@@ -108,200 +50,6 @@ void resetIoCounters(FakeBus& bus) {
     bus.readOrMask[reg] = 0;
     bus.readXorMask[reg] = 0;
   }
-}
-
-uint32_t fakeConversionTimeMs(uint16_t config) {
-  const DataRate rate = static_cast<DataRate>(
-      (config & cmd::MASK_DR) >> cmd::BIT_DR);
-  return (worstCaseConversionTimeUs(rate) + 999U) / 1000U;
-}
-
-void updateFakeConversionState(FakeBus& bus) {
-  if (!bus.modelConversionState || !bus.modeledConversionActive ||
-      static_cast<int32_t>(bus.nowMs - bus.modeledConversionCompleteMs) < 0) {
-    return;
-  }
-  if (bus.modeledStopAfterConversion ||
-      (bus.reg[cmd::REG_CONFIG] & cmd::MASK_MODE) != cmd::MODE_CONTINUOUS) {
-    bus.modeledConversionActive = false;
-    bus.modeledStopAfterConversion = false;
-    bus.reg[cmd::REG_CONFIG] |= cmd::OS_IDLE;
-    return;
-  }
-  bus.modeledConversionCompleteMs =
-      bus.nowMs + fakeConversionTimeMs(bus.reg[cmd::REG_CONFIG]);
-  bus.reg[cmd::REG_CONFIG] &= static_cast<uint16_t>(~cmd::MASK_OS);
-}
-
-void applyFakeConfigWrite(FakeBus& bus, uint16_t value) {
-  updateFakeConversionState(bus);
-  const bool wasActive = bus.modeledConversionActive;
-  bus.reg[cmd::REG_CONFIG] = value;
-  if (wasActive) {
-    bus.modeledStopAfterConversion =
-        (value & cmd::MASK_MODE) == cmd::MODE_SINGLE_SHOT;
-    bus.reg[cmd::REG_CONFIG] &= static_cast<uint16_t>(~cmd::MASK_OS);
-    return;
-  }
-
-  const bool continuous =
-      (value & cmd::MASK_MODE) == cmd::MODE_CONTINUOUS;
-  const bool startSingleShot =
-      !continuous && (value & cmd::MASK_OS) == cmd::OS_START;
-  if (continuous || startSingleShot) {
-    bus.modeledConversionActive = true;
-    bus.modeledStopAfterConversion = !continuous;
-    bus.modeledConversionCompleteMs = bus.nowMs + fakeConversionTimeMs(value);
-    bus.reg[cmd::REG_CONFIG] &= static_cast<uint16_t>(~cmd::MASK_OS);
-  } else {
-    bus.modeledConversionActive = false;
-    bus.modeledStopAfterConversion = false;
-    bus.reg[cmd::REG_CONFIG] |= cmd::OS_IDLE;
-  }
-}
-
-bool comparatorIsUsable(const FakeBus& bus) {
-  const int16_t low = static_cast<int16_t>(bus.reg[cmd::REG_LO_THRESH]);
-  const int16_t high = static_cast<int16_t>(bus.reg[cmd::REG_HI_THRESH]);
-  return (bus.reg[cmd::REG_CONFIG] & 0x0003U) == 0x0003U || high > low ||
-         (low >= 0 && high < 0);
-}
-
-Status fakeWrite(uint8_t address, const uint8_t* data, size_t len, uint32_t timeoutMs,
-                 void* user) {
-  FakeBus* bus = static_cast<FakeBus*>(user);
-  bus->writeCalls++;
-  const uint8_t fault =
-      ++bus->transfers == bus->faultOnTransfer ? bus->faultKind : uint8_t{NO_FAULT};
-  bus->lastWriteAddress = address;
-  bus->lastWriteTimeoutMs = timeoutMs;
-  bus->nowMs += bus->writeAdvanceMs;
-  if (address == 0x00U) {
-    if (data == nullptr || len != 1 || data[0] != 0x06U) {
-      return Status::Error(Err::INVALID_PARAM, "invalid fake general call");
-    }
-    bus->generalCalls++;
-    if (bus->writeStatus.ok() || bus->applyFailedWrite) {
-      bus->reg[cmd::REG_CONVERSION] = 0x0000U;
-      bus->reg[cmd::REG_CONFIG] = 0x8583U;
-      bus->reg[cmd::REG_LO_THRESH] = 0x8000U;
-      bus->reg[cmd::REG_HI_THRESH] = 0x7FFFU;
-      bus->modeledConversionActive = false;
-    }
-    return bus->writeStatus;
-  }
-  if (data == nullptr || len != 3) {
-    return Status::Error(Err::INVALID_PARAM, "invalid fake I2C write");
-  }
-  if (bus->expectedAddress != 0 && address != bus->expectedAddress) {
-    return Status::Error(Err::I2C_NACK_ADDR, "unexpected fake I2C address");
-  }
-  if (data[0] == cmd::REG_CONVERSION || data[0] > cmd::REG_HI_THRESH) {
-    return Status::Error(Err::INVALID_PARAM, "invalid fake writable register");
-  }
-  const bool failThisWrite =
-      bus->failWriteOnCall != 0 && bus->writeCalls == bus->failWriteOnCall;
-  if (failThisWrite && !bus->applyFailedWrite) {
-    return bus->failWriteStatus;
-  }
-  if (!bus->writeStatus.ok() && !bus->applyFailedWrite) {
-    return bus->writeStatus;
-  }
-  if (fault == ADDRESS_NACK) {
-    return Status::Error(Err::I2C_NACK_ADDR, "no device", -31);
-  }
-  if (fault == TIMEOUT_LOST) {
-    return Status::Error(Err::I2C_TIMEOUT, "lost write", -32);
-  }
-  if (fault == WRONG_DATA && data[0] != cmd::REG_CONFIG) {
-    return Status::Ok();  // Acknowledged, but the register keeps its old value.
-  }
-  bus->lastWriteReg = data[0];
-  bus->lastWriteValue = (static_cast<uint16_t>(data[1]) << 8) | data[2];
-  if (bus->modelConversionState && bus->lastWriteReg == cmd::REG_CONFIG) {
-    applyFakeConfigWrite(*bus, bus->lastWriteValue);
-  } else {
-    bus->reg[bus->lastWriteReg] = bus->lastWriteValue;
-    if (bus->lastWriteReg == cmd::REG_CONFIG &&
-        (bus->lastWriteValue & cmd::MASK_MODE) == cmd::MODE_SINGLE_SHOT &&
-        (bus->lastWriteValue & cmd::MASK_OS) == cmd::OS_BUSY) {
-      bus->reg[cmd::REG_CONFIG] |= cmd::OS_IDLE;
-    }
-  }
-  if (bus->lastWriteReg != cmd::REG_CONFIG && bus->tracedPairs < 8U) {
-    bus->tracedLow[bus->tracedPairs] = static_cast<int16_t>(bus->reg[cmd::REG_LO_THRESH]);
-    bus->tracedHigh[bus->tracedPairs] = static_cast<int16_t>(bus->reg[cmd::REG_HI_THRESH]);
-    bus->tracedPairs++;
-  }
-  if (!comparatorIsUsable(*bus)) {
-    bus->unusableComparatorStates++;
-  }
-  if (fault == TIMEOUT_APPLIED) {
-    return Status::Error(Err::I2C_TIMEOUT, "applied write", -33);
-  }
-  return failThisWrite ? bus->failWriteStatus : bus->writeStatus;
-}
-
-Status fakeWriteRead(uint8_t address, const uint8_t* txData, size_t txLen, uint8_t* rxData,
-                     size_t rxLen, uint32_t timeoutMs, void* user) {
-  FakeBus* bus = static_cast<FakeBus*>(user);
-  bus->readCalls++;
-  const uint8_t fault =
-      ++bus->transfers == bus->faultOnTransfer ? bus->faultKind : uint8_t{NO_FAULT};
-  bus->lastReadAddress = address;
-  bus->lastReadTimeoutMs = timeoutMs;
-  bus->nowMs += bus->readAdvanceMs;
-  if (bus->expectedAddress != 0 && address != bus->expectedAddress) {
-    return Status::Error(Err::I2C_NACK_ADDR, "unexpected fake I2C address");
-  }
-  if (!bus->readStatus.ok()) {
-    return bus->readStatus;
-  }
-  if (bus->failReadOnCall != 0 && bus->readCalls == bus->failReadOnCall) {
-    return bus->failReadStatus;
-  }
-  if (txData == nullptr || txLen == 0 || (rxLen > 0 && rxData == nullptr)) {
-    return Status::Error(Err::INVALID_PARAM, "invalid fake I2C buffers");
-  }
-  if (txData[0] >= 4) {
-    return Status::Error(Err::INVALID_PARAM, "invalid fake register");
-  }
-  if (fault == ADDRESS_NACK || fault == TIMEOUT_LOST || fault == TIMEOUT_APPLIED) {
-    return Status::Error(fault == ADDRESS_NACK ? Err::I2C_NACK_ADDR : Err::I2C_TIMEOUT,
-                         "failed read", -34);
-  }
-  updateFakeConversionState(*bus);
-  uint8_t reg = txData[0];
-  uint16_t value = bus->reg[reg];
-  if (fault == WRONG_DATA) {
-    value ^= 0x0020U;
-  }
-  value = static_cast<uint16_t>((value | bus->readOrMask[reg]) ^ bus->readXorMask[reg]);
-  if (txData[0] == cmd::REG_CONFIG) {
-    value = static_cast<uint16_t>((value | bus->configReadOrMask) ^ bus->configReadXorMask);
-  }
-  if (rxLen >= 1) {
-    rxData[0] = static_cast<uint8_t>((value >> 8) & 0xFF);
-  }
-  if (rxLen >= 2) {
-    rxData[1] = static_cast<uint8_t>(value & 0xFF);
-  }
-  for (size_t i = 2; i < rxLen; ++i) {
-    rxData[i] = 0;
-  }
-  return Status::Ok();
-}
-
-Status fakeRead(uint8_t address, uint8_t* rxData, size_t rxLen, uint32_t timeoutMs,
-                void* user) {
-  FakeBus* bus = static_cast<FakeBus*>(user);
-  bus->alertReads++;
-  bus->lastAlertTimeoutMs = timeoutMs;
-  if (address != 0x0CU || rxData == nullptr || rxLen != 1) {
-    return Status::Error(Err::INVALID_PARAM, "invalid fake alert read");
-  }
-  rxData[0] = bus->alertAnswer;
-  return bus->readStatus;
 }
 
 uint32_t fakeNowMs(void* user) {
@@ -507,37 +255,6 @@ OperationResult finishModeledOwnerOperation(ADS1115::ADS1115& dev, FakeBus& bus,
 }
 
 }  // namespace
-
-void test_example_bus_clear_releases_lines_and_bounds_stuck_clock() {
-  const int stuckPins[] = {-1, 8, 9};
-  for (int stuckPin : stuckPins) {
-    Wire = TwoWire{};
-    resetStubPins();
-    gMicrosValue = UINT32_MAX - 1000U;
-    const uint32_t startedUs = gMicrosValue;
-    if (stuckPin >= 0) gStubPins[stuckPin].heldLow = true;
-    TEST_ASSERT_EQUAL(stuckPin < 0, transport::initWire(8, 9, 400000, 3));
-    TEST_ASSERT_EQUAL_UINT32(stuckPin < 0 ? 1U : 0U, Wire._beginCalls);
-    TEST_ASSERT_EQUAL_UINT32(0, gActiveHighWrites);
-    TEST_ASSERT_EQUAL_INT(OUTPUT_OPEN_DRAIN, gStubPins[8].mode);
-    TEST_ASSERT_EQUAL_INT(OUTPUT_OPEN_DRAIN, gStubPins[9].mode);
-    TEST_ASSERT_EQUAL_INT(HIGH, gStubPins[8].level);
-    TEST_ASSERT_EQUAL_INT(HIGH, gStubPins[9].level);
-    TEST_ASSERT_LESS_OR_EQUAL_UINT32(3000U, gMicrosValue - startedUs);
-  }
-  Wire = TwoWire{};
-  resetStubPins();
-  gMicrosValue = 0;
-  gStubPins[9].lowReadsRemaining = 2;
-  TEST_ASSERT_TRUE(transport::initWire(8, 9, 400000, 3));
-  TEST_ASSERT_GREATER_OR_EQUAL_UINT32(2000U, gMicrosValue);
-  TEST_ASSERT_EQUAL_UINT32(400000, Wire._beginFrequency);
-  TEST_ASSERT_EQUAL_UINT32(3U, Wire.getTimeOut());
-  TEST_ASSERT_EQUAL_UINT32(0, Wire._clockCalls);
-  TEST_ASSERT_EQUAL_UINT32(0, gActiveHighWrites);
-  resetStubPins();
-  Wire = TwoWire{};
-}
 
 void setUp() {}
 void tearDown() {}
@@ -7897,21 +7614,6 @@ void test_apply_readback_transport_failure_is_no_conversion_evidence() {
   assertNoIoSince(bus, 2U, 1U);
 }
 
-// M1#10: Wire result 2 does not prove the address phase.
-void test_example_wire_result_two_is_a_general_error() {
-  const Err expected[] = {Err::OK, Err::INVALID_PARAM, Err::I2C_ERROR, Err::I2C_NACK_DATA,
-                          Err::I2C_BUS, Err::I2C_TIMEOUT, Err::I2C_ERROR};
-  const uint8_t data[] = {cmd::REG_CONFIG, 0x05U, 0x83U};
-  for (uint8_t code = 0; code < 7U; ++code) {
-    TwoWire wire;
-    wire._endResult = code;
-    const Status st = transport::wireWrite(0x48, data, sizeof(data), 10U, &wire);
-    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(expected[code]),
-                            static_cast<uint8_t>(st.code));
-    TEST_ASSERT_EQUAL_INT32(code, st.detail);
-  }
-}
-
 // Old uncertainty alone is no effect of the new job: it may end at once.
 void test_recover_before_its_first_write_ends_without_a_quiet_interval() {
   for (uint8_t cancel = 0; cancel < 2U; ++cancel) {
@@ -9573,27 +9275,6 @@ void test_vectors_unknown_effect_of_a_setting() {
   }
 }
 
-// Group "wire_short_read" (D04): the received count, and no data.
-void test_vectors_wire_short_read() {
-  struct Vector { uint8_t asked; uint8_t received; bool ok; };
-  const Vector vectors[] = {{6U, 6U, true}, {6U, 5U, false}, {6U, 0U, false}, {1U, 0U, false},
-                            {2U, 1U, false}};
-  const uint8_t reg = cmd::REG_CONVERSION;
-  for (const Vector& v : vectors) {
-    TwoWire wire;
-    wire._maxReceived = v.received;
-    uint8_t rx[6];
-    std::memset(rx, 0xA5, sizeof(rx));
-    const Status st = transport::wireWriteRead(0x48, &reg, 1U, rx, v.asked, 10U, &wire);
-    TEST_ASSERT_EQUAL(v.ok, st.ok());
-    if (!v.ok) {
-      TEST_ASSERT_TRUE(st.is(Err::I2C_ERROR));
-      TEST_ASSERT_EQUAL_INT32(v.received, st.detail);
-      TEST_ASSERT_EQUAL_HEX8(0xA5, rx[0]);
-    }
-  }
-}
-
 // Group "sample" id 01 (D08): each conversion comes once. In continuous mode
 // readRaw() may repeat the latest value, there the ready flag tells it.
 void test_vectors_each_conversion_is_read_once() {
@@ -11028,7 +10709,6 @@ void test_clockless_latest_reads_do_not_stop_the_settling() {
 
 int main() {
   UNITY_BEGIN();
-  RUN_TEST(test_example_bus_clear_releases_lines_and_bounds_stuck_clock);
   RUN_TEST(test_status_ok);
   RUN_TEST(test_status_error);
   RUN_TEST(test_status_in_progress);
@@ -11271,7 +10951,6 @@ int main() {
   RUN_TEST(test_unverified_continuous_apply_reconciles_after_cancel_and_deadline);
   RUN_TEST(test_apply_readback_that_shows_conversion_blocks_a_direct_start);
   RUN_TEST(test_apply_readback_transport_failure_is_no_conversion_evidence);
-  RUN_TEST(test_example_wire_result_two_is_a_general_error);
   RUN_TEST(test_recover_before_its_first_write_ends_without_a_quiet_interval);
   RUN_TEST(test_vectors_deadline_counts_from_the_start);
   RUN_TEST(test_vectors_absolute_deadline_becomes_a_limit);
@@ -11309,7 +10988,6 @@ int main() {
   RUN_TEST(test_owner_read_uses_every_multiplexer_code);
   RUN_TEST(test_two_live_drivers_on_one_bus_stay_independent);
   RUN_TEST(test_vectors_unknown_effect_of_a_setting);
-  RUN_TEST(test_vectors_wire_short_read);
   RUN_TEST(test_vectors_each_conversion_is_read_once);
   RUN_TEST(test_two_live_drivers_keep_their_own_waits_and_reasons);
   RUN_TEST(test_drift_seen_by_the_readiness_poll_needs_an_idle_preflight);

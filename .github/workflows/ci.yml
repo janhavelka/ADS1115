@@ -88,7 +88,7 @@ jobs:
         run: python tools/check_core_timing_guard.py
 
       - name: Run native tests
-        run: pio test -e native
+        run: pio test -e native -e native_console
 
   esp-idf-build:
     name: esp-idf-build (${{ matrix.check }})
@@ -164,4 +164,8 @@ jobs:
           test -f "$unpacked/include/ADS1115/Version.h"
           g++ -std=c++11 -Wall -Wextra -Wpedantic -Werror \
             -I"$unpacked/include" -fsyntax-only "$unpacked/src/ADS1115.cpp"
+          g++ -std=c++17 -Wall -Wextra -Wpedantic -Werror \
+            -I"$unpacked/include" -fsyntax-only \
+            "$unpacked/examples/common/Ads1115Console.cpp" \
+            "$unpacked/examples/common/testkit/testkit_console.cpp"
 

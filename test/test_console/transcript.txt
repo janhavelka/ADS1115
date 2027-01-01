@@ -1,0 +1,592 @@
+[I] library=ADS1115 lib_version=2.0.2
+[I] commit=0123456789abcdef0123456789abcdef01234567 clean=yes
+[I] framework=pc fw_version=1 target=host board= start_writes=config,thresholds
+[I] init: OK (0), detail=0, effect=changed, verified=yes
+> help
+=== ADS1115 CLI Help ===
+[console]
+  help [group|command]             - [cached] List commands or explain one
+  version                          - [cached] Library, commit, framework, board
+  status                           - [cached] Last known state of driver and job
+  result                           - [cached] End of the last command that was not cached
+  cancel                           - [cached] Stop the running job
+  color <on|off>                   - [cached] Colour of the text for people
+[measure]
+  read                             - [read] New conversion, wait for it (mode single)
+  read <count:1..10000>            - [read] New conversions, one row for each
+  start                            - [read] Start a conversion and do not wait
+  start <mux:0..7>                 - [setting] Switch the input and start. read and voltage then want recover
+  ready                            - [read] Is the conversion of start ready? failed: lost by an error
+  raw                              - [read] Read the code when it is ready
+  latest                           - [read] Read the data register, ready or not
+  voltage                          - [read] Read the voltage when it is ready (mode single)
+[chip]
+  init                             - [setting] Start the driver at the address of addr, default settings
+  config                           - [read] Read all settings from the chip
+  settings                         - [cached] Settings that the driver remembers, level at ALERT/RDY
+  timing                           - [cached] Times and step of the remembered settings
+  ch <ain:0..3>                    - [setting] Input AINx to GND
+  diff <pair:0..3>                 - [setting] Inputs 0: AIN0-AIN1, 1: 0-3, 2: 1-3, 3: 2-3
+  gain <0..5>                      - [setting] Range 0: 6.144, 1: 4.096, 2: 2.048 to 5: 0.256 V
+  rate <0..7>                      - [setting] Speed 0: 8, 1: 16 to 4: 128, 5: 250, 6: 475, 7: 860 SPS
+  mode <single|cont>               - [setting] Single conversions or one after the other
+  shutdown                         - [setting] Stop measuring, the chip sleeps in mode single
+  recover                          - [setting] Write the last wanted settings again and compare
+  invalidate                       - [setting] Tell the driver that the chip lost its settings
+  health                           - [cached] Counters and last errors of the driver
+[comparator]
+  comp                             - [read] Read the comparator settings from the chip
+  comp disable                     - [setting] Switch ALERT/RDY off
+  comp queue disable               - [setting] Switch ALERT/RDY off
+  comp queue <1|2|4> confirm       - [load] ALERT/RDY on after so many conversions
+  comp th <low:-32768..32767> <high:-32768..32767> confirm - [load] Limits as codes, low < high
+  comp mode <trad|window> confirm  - [load] Above high until below low, or outside
+  comp pol <low|high> confirm      - [load] Active level of ALERT/RDY
+  comp latch <0..1> confirm        - [load] 1: ALERT/RDY stays until data is read
+  comp rdy confirm                 - [load] ALERT/RDY shows the end of each conversion
+[registers]
+  reg <reg:0..3>                   - [read] Data, config, low limit, high limit
+  wreg <reg:1..3> <value:0..65535> confirm - [load] Raw write, after it the driver wants recover
+  config write <value:0..65535> confirm - [load] Config word that the driver takes over
+[bus]
+  scan                             - [read] Look for devices
+  probe                            - [read] Does the chip answer? It has no identity
+  probe <addr:0x08..0x77>          - [read] Does a device answer at this address?
+  addr                             - [cached] Selected address and the one in use
+  addr <addr:0x48..0x4B>           - [cached] Select the address for init and own bind
+  alert confirm                    - [bus] Ask who holds ALERT (SMBus)
+  busreset confirm                 - [bus] General call reset
+  busrecover confirm               - [bus] Free a stuck bus
+[owner]
+  own                              - [cached] State of the operations that own poll moves on
+  own bind                         - [setting] Bind to the address of addr, without clock and transfer
+  own init                         - [setting] Write and compare the settings
+  own apply                        - [setting] Write the last good settings again
+  own recover                      - [setting] Write the last wanted settings again
+  own shutdown                     - [setting] Stop measuring
+  own read <ain:0..3>              - [setting] Switch to AINx and read once
+  own poll <transfers:0..255>      - [setting] Move it on, at most 3 at a time
+  own unbind                       - [setting] Forget chip and settings, no transfer
+[tests]
+  stress <count:1..100000>         - [read] Many reads, one row for 100
+  selftest                         - [setting] All kinds of calls, ALERT/RDY off meanwhile
+[I] help: OK (0), detail=0, effect=none
+> help comp
+Usage: comp
+  Effect: read
+  Group: comparator
+  Aliases: none
+  Text: Read the comparator settings from the chip
+  Example: comp
+[I] help: OK (0), detail=0, effect=none
+> help comp th
+Usage: comp th <low:-32768..32767> <high:-32768..32767> confirm
+  Effect: load
+  Group: comparator
+  Aliases: none
+  Text: Limits as codes, low < high
+  Example: comp th -100 100 confirm
+[I] help: OK (0), detail=0, effect=none
+> version
+  library: ADS1115
+  lib_version: 2.0.2
+  commit: 0123456789abcdef0123456789abcdef01234567
+  clean: yes
+  framework: pc
+  fw_version: 1
+  target: host
+  board: 
+  chip: ADS1115
+  start_writes: config,thresholds
+[I] version: OK (0), detail=0, effect=none
+> status
+  state: READY
+  settings: VERIFIED
+  dirty: no
+  conversion: none
+  error of the regular work: none
+  job: none
+[I] status: OK (0), detail=0, effect=none
+> color off
+[I] color: OK (0), detail=0, effect=none
+> color on
+[I] color: OK (0), detail=0, effect=none
+> config
+  mux: 4
+  input: AIN0
+  gain: 2
+  range: 2.048000 V
+  rate: 4
+  speed: 128 SPS
+  mode: single
+  comp_use: off
+  comp_mode: trad
+  comp_pol: low
+  comp_latch: 0
+  comp_queue: disable
+  low: -32768
+  high: 32767
+[I] config: OK (0), detail=0, effect=none
+> settings
+  mux: 4
+  input: AIN0
+  gain: 2
+  range: 2.048000 V
+  rate: 4
+  speed: 128 SPS
+  mode: single
+  comp_use: off
+  comp_mode: trad
+  comp_pol: low
+  comp_latch: 0
+  comp_queue: disable
+  low: -32768
+  high: 32767
+  ready_mode: no
+  ready_by_pin: no
+  alert_level: none
+[I] settings: OK (0), detail=0, effect=none
+> health
+  state: READY
+  online: yes
+  failures in a row: 0
+  total_failed: 0
+  total_ok: 10
+  last good transfer at: 1385 ms
+  last failed transfer at: 0 ms
+  last_error: OK
+  last_detail: 0
+  dirty_error: OK
+  dirty_detail: 0
+[I] health: OK (0), detail=0, effect=none
+> timing
+  driver waits: 10 ms
+  slowest conversion: 9.681 ms
+  one read at most: 210 ms
+  one step: 62.500 uV
+[I] timing: OK (0), detail=0, effect=none
+> read
+  raw: 8000
+  voltage: 0.500000 V
+  input: AIN0
+  range: 2.048000 V
+[I] read: OK (0), detail=0, effect=none
+> read 3
+[I] read: accepted, limit_ms=2330, cancel stops it
+  1: 8000
+  voltage: 0.500000 V
+  2: 8000
+  voltage: 0.500000 V
+  3: 8000
+  voltage: 0.500000 V
+[I] read: OK (0), detail=0, effect=none, ok=3, failed=0
+> start 5
+[I] start: OK (0), detail=0, effect=changed, verified=yes
+> ready
+  ready: yes
+[I] ready: OK (0), detail=0, effect=none
+> raw
+  raw: 8000
+[I] raw: OK (0), detail=0, effect=none
+> read
+  raw: not read
+  voltage: not read
+  input: not read
+  range: not read
+[E] read: CONFIG_UNKNOWN (20), detail=0, effect=none, Recover verified configuration before typed read
+> recover
+[I] recover: OK (0), detail=0, effect=changed, verified=yes
+> start
+[I] start: OK (0), detail=0, effect=none
+> latest
+  raw: 8000
+[I] latest: OK (0), detail=0, effect=none
+> start
+[I] start: OK (0), detail=0, effect=none
+> voltage
+  raw: 8000
+  voltage: 0.500000 V
+[I] voltage: OK (0), detail=0, effect=none
+> init
+[I] init: OK (0), detail=0, effect=changed, verified=yes
+> ch 1
+[I] ch: OK (0), detail=0, effect=changed, verified=yes
+> diff 2
+[I] diff: OK (0), detail=0, effect=changed, verified=yes
+> gain 4
+[I] gain: OK (0), detail=0, effect=changed, verified=yes
+> rate 0
+[I] rate: OK (0), detail=0, effect=changed, verified=yes
+> read
+[I] read: accepted, limit_ms=2000, cancel stops it
+  raw: 8000
+  voltage: 0.125000 V
+  input: AIN1-AIN3
+  range: 0.512000 V
+[I] read: OK (0), detail=0, effect=none
+> rate 7
+[I] rate: OK (0), detail=0, effect=changed, verified=yes
+> comp
+  comp_use: off
+  comp_mode: trad
+  comp_pol: low
+  comp_latch: 0
+  comp_queue: disable
+  low: -32768
+  high: 32767
+[I] comp: OK (0), detail=0, effect=none
+> comp mode window confirm
+[I] comp mode: OK (0), detail=0, effect=changed, verified=yes
+> comp pol high confirm
+[I] comp pol: OK (0), detail=0, effect=changed, verified=yes
+> comp latch 1 confirm
+[I] comp latch: OK (0), detail=0, effect=changed, verified=yes
+> comp th -100 100 confirm
+[I] comp th: OK (0), detail=0, effect=changed, verified=yes
+> comp queue 2 confirm
+[I] comp queue: OK (0), detail=0, effect=changed, verified=yes
+> comp queue 2
+[W] would change: ALERT/RDY may switch what is connected to it
+[W] type: comp queue 2 confirm
+[E] comp queue: CONFIRM_MISSING (-), detail=0, effect=none, nothing was sent
+> comp
+  comp_use: limits
+  comp_mode: window
+  comp_pol: high
+  comp_latch: 1
+  comp_queue: 2
+  low: -100
+  high: 100
+[I] comp: OK (0), detail=0, effect=none
+> comp queue disable
+[I] comp queue: OK (0), detail=0, effect=changed, verified=yes
+> comp rdy confirm
+[I] comp rdy: OK (0), detail=0, effect=changed, verified=yes
+> config
+  mux: 2
+  input: AIN1-AIN3
+  gain: 4
+  range: 0.512000 V
+  rate: 7
+  speed: 860 SPS
+  mode: single
+  comp_use: ready
+  comp_mode: trad
+  comp_pol: high
+  comp_latch: 0
+  comp_queue: 1
+  low: 0
+  high: -32768
+[I] config: OK (0), detail=0, effect=none
+> selftest
+[I] selftest: accepted, limit_ms=20000, cancel stops it
+  probe
+  setters
+  direct
+  blocking
+  staged
+  continuous
+[I] selftest: OK (0), detail=0, effect=changed, restored=yes
+> comp disable
+[I] comp disable: OK (0), detail=0, effect=changed, verified=yes
+> comp th 5 -5 confirm
+[E] comp th: INVALID_PARAM (5), detail=0, effect=none, High threshold must exceed low threshold
+> mode cont
+[I] mode: accepted, limit_ms=2000, cancel stops it
+[I] mode: OK (0), detail=0, effect=changed, verified=yes
+> raw
+  raw: 8000
+[I] raw: OK (0), detail=0, effect=none
+> read
+  raw: not read
+  voltage: not read
+  input: not read
+  range: not read
+[E] read: UNSUPPORTED_OPERATION (15), detail=0, effect=none, Blocking fresh reads require single-shot mode
+> selftest
+[I] selftest: accepted, limit_ms=20000, cancel stops it
+  probe
+  setters
+  direct
+  blocking
+  staged
+  continuous
+[I] selftest: OK (0), detail=0, effect=changed, restored=yes
+> mode single
+[I] mode: accepted, limit_ms=2000, cancel stops it
+[I] mode: OK (0), detail=0, effect=changed, verified=yes
+> reg 1
+  value: 0xa9eb
+[I] reg: OK (0), detail=0, effect=none
+> reg 2
+  value: 0x0000
+[I] reg: OK (0), detail=0, effect=none
+> wreg 2 0x8001 confirm
+[I] wreg: OK (0), detail=0, effect=changed, verified=yes
+> config
+  mux: 2
+  input: AIN1-AIN3
+  gain: 4
+  range: 0.512000 V
+  rate: 7
+  speed: 860 SPS
+  mode: single
+  comp_use: off
+  comp_mode: trad
+  comp_pol: high
+  comp_latch: 0
+  comp_queue: disable
+  low: -32767
+  high: -32768
+[I] config: OK (0), detail=0, effect=none
+> recover
+[I] recover: OK (0), detail=0, effect=changed, verified=yes
+> config write 0x0583 confirm
+[I] config write: OK (0), detail=0, effect=changed, verified=yes
+> recover
+[I] recover: OK (0), detail=0, effect=changed, verified=yes
+> invalidate
+[I] invalidate: OK (0), detail=0, effect=none
+> status
+  state: READY
+  settings: UNKNOWN
+  dirty: yes
+  conversion: running
+  error of the regular work: CONFIG_UNKNOWN
+  job: none
+[I] status: OK (0), detail=0, effect=none
+> recover
+[I] recover: accepted, limit_ms=2000, cancel stops it
+[I] recover: OK (0), detail=0, effect=changed, verified=yes
+> shutdown
+[I] shutdown: OK (0), detail=0, effect=changed, verified=yes
+> scan
+[I] scan: accepted, limit_ms=60000, cancel stops it
+  0x48
+[I] scan: OK (0), detail=0, effect=none, found=1
+> probe
+  answers at: 0x48
+  identity: none
+[I] probe: OK (0), detail=0, effect=none
+> probe 0x48
+  answers at: 0x48
+  identity: none
+[I] probe: OK (0), detail=0, effect=none
+> probe 0x49
+[E] probe: I2C_NACK_ADDR (10), detail=-1, effect=none, Nobody answers at this address
+> addr
+  selected: 0x48
+  used: 0x48
+[I] addr: OK (0), detail=0, effect=none
+> addr 0x49
+  selected: 0x49
+  used: 0x48
+[I] addr: OK (0), detail=0, effect=none
+> addr 0x48
+  selected: 0x48
+  used: 0x48
+[I] addr: OK (0), detail=0, effect=none
+> own
+  bound: yes
+  initialized: yes
+  settings: VERIFIED
+  generation: 35
+  operation: none
+  operation_state: IDLE
+  step: IDLE
+  last_status: OK
+  token: 0
+  result_waits: no
+[I] own: OK (0), detail=0, effect=none
+> own read 2
+[I] own read: accepted, limit_ms=86400000, cancel stops it
+>> status
+  state: READY
+  settings: APPLYING
+  dirty: no
+  conversion: none
+  error of the regular work: none
+  job: own read
+[I] status: OK (0), detail=0, effect=none
+> >> read
+[E] read: BUSY (-), detail=0, effect=none, own read is running, use cancel
+> >> own poll 1
+  transfers: 1
+  step: WAIT_CONVERSION
+  done: no
+[I] own poll: OK (0), detail=0, effect=changed, verified=no
+> >> own poll 3
+  transfers: 0
+  step: WAIT_CONVERSION
+  done: no
+[I] own poll: OK (0), detail=0, effect=none
+> >> own poll 3
+  transfers: 2
+  step: COMPLETE
+  done: yes
+[I] own poll: OK (0), detail=0, effect=none
+> 
+  raw: 8000
+  voltage: 0.500000 V
+  input: AIN2
+  range: 2.048000 V
+  sequence: 8
+[I] own read: OK (0), detail=0, effect=changed, verified=yes
+> own shutdown
+[I] own shutdown: accepted, limit_ms=86400000, cancel stops it
+>> own poll 0
+  transfers: 0
+  step: WRITE_IDLE
+  done: no
+[I] own poll: OK (0), detail=0, effect=none
+> >> cancel
+[I] cancel: OK (0), detail=0, effect=none, stopped=own shutdown
+> 
+[E] own shutdown: CANCELLED (-), detail=0, effect=none, driver=before_effect, stopped by cancel
+> result
+  for: 0
+  name: own shutdown
+  code: CANCELLED
+  detail: 0
+  effect: none
+  rows: 0
+  driver: before_effect
+[I] result: OK (0), detail=0, effect=none
+> own bind
+[I] own bind: OK (0), detail=0, effect=none
+> own
+  bound: yes
+  initialized: no
+  settings: UNCONFIGURED
+  generation: 0
+  operation: none
+  operation_state: IDLE
+  step: IDLE
+  last_status: OK
+  token: 0
+  result_waits: no
+[I] own: OK (0), detail=0, effect=none
+> own init
+[I] own init: accepted, limit_ms=86400000, cancel stops it
+>> own poll 3
+  transfers: 3
+  step: VERIFY_LOW
+  done: no
+[I] own poll: OK (0), detail=0, effect=changed, verified=no
+> >> own poll 3
+  transfers: 3
+  step: VERIFY_CONFIG
+  done: no
+[I] own poll: OK (0), detail=0, effect=changed, verified=no
+> >> own poll 3
+  transfers: 1
+  step: COMPLETE
+  done: yes
+[I] own poll: OK (0), detail=0, effect=none
+> 
+[I] own init: OK (0), detail=0, effect=changed, verified=yes
+> own apply
+[I] own apply: accepted, limit_ms=86400000, cancel stops it
+>> own poll 3
+  transfers: 3
+  step: VERIFY_HIGH
+  done: no
+[I] own poll: OK (0), detail=0, effect=changed, verified=no
+> >> own poll 3
+  transfers: 3
+  step: COMPLETE
+  done: yes
+[I] own poll: OK (0), detail=0, effect=changed, verified=no
+> 
+[I] own apply: OK (0), detail=0, effect=changed, verified=yes
+> own recover
+[I] own recover: accepted, limit_ms=86400000, cancel stops it
+>> own poll 3
+  transfers: 3
+  step: VERIFY_LOW
+  done: no
+[I] own poll: OK (0), detail=0, effect=changed, verified=no
+> >> own poll 3
+  transfers: 3
+  step: VERIFY_CONFIG
+  done: no
+[I] own poll: OK (0), detail=0, effect=changed, verified=no
+> >> own poll 3
+  transfers: 1
+  step: COMPLETE
+  done: yes
+[I] own poll: OK (0), detail=0, effect=none
+> 
+[I] own recover: OK (0), detail=0, effect=changed, verified=yes
+> own poll 1
+[E] own poll: NO_JOB (-), detail=0, effect=none, no job waits for a step
+> own unbind
+[I] own unbind: OK (0), detail=0, effect=none
+> read
+  raw: not read
+  voltage: not read
+  input: not read
+  range: not read
+[E] read: NOT_INITIALIZED (1), detail=0, effect=none, Driver not initialized
+> status
+  state: UNINIT
+  settings: UNBOUND
+  dirty: no
+  conversion: none
+  error of the regular work: none
+  job: none
+[I] status: OK (0), detail=0, effect=none
+> init
+[I] init: OK (0), detail=0, effect=changed, verified=yes
+> stress 200
+[I] stress: accepted, limit_ms=24000, cancel stops it
+  1: 0.500000 to 0.500000 V, failed 0 of 100
+  101: 0.500000 to 0.500000 V, failed 0 of 100
+[I] stress: OK (0), detail=0, effect=none, ok=200, failed=0
+> stress 5000
+[I] stress: accepted, limit_ms=552000, cancel stops it
+>> cancel
+[I] cancel: OK (0), detail=0, effect=none, stopped=stress
+> 
+  1: 0.500000 to 0.500000 V, failed 0 of 4
+[E] stress: CANCELLED (-), detail=0, effect=none, ok=4, failed=0, stopped by cancel
+> result
+  for: 0
+  name: stress
+  code: CANCELLED
+  detail: 0
+  effect: none
+  rows: 1
+  ok: 4
+  failed: 0
+[I] result: OK (0), detail=0, effect=none
+> cancel
+[I] cancel: OK (0), detail=0, effect=none, stopped=none
+> alert confirm
+  addr: 0x48
+  side: high
+[I] alert: OK (0), detail=0, effect=changed, verified=no
+> alert confirm
+[E] alert: I2C_ERROR (3), detail=-1, effect=none, I2C error, maybe no acknowledge
+> busreset confirm
+[I] busreset: OK (0), detail=0, effect=changed, verified=yes
+> recover
+[I] recover: accepted, limit_ms=2000, cancel stops it
+[I] recover: OK (0), detail=0, effect=changed, verified=yes
+> busrecover confirm
+[I] busrecover: OK (0), detail=0, effect=changed, verified=yes
+> busrecover
+[W] would change: clocks go out that end the transfer of any device
+[W] type: busrecover confirm
+[E] busrecover: CONFIRM_MISSING (-), detail=0, effect=none, nothing was sent
+> gain 7
+[E] gain: BAD_ARGUMENT (-), detail=1, effect=none, usage: gain <0..5>
+> GAIN 1
+[E] GAIN: UNKNOWN_COMMAND (-), detail=0, effect=none, type help
+> stressx100000
+[E] stressx100000: UNKNOWN_COMMAND (-), detail=0, effect=none, type help
+> read -1
+[E] read: BAD_ARGUMENT (-), detail=1, effect=none, usage: read | read <count:1..10000>
+> jobs
+[E] jobs: UNKNOWN_COMMAND (-), detail=0, effect=none, type help
+> 

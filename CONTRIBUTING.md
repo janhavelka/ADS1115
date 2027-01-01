@@ -44,11 +44,17 @@ Run the complete host/guard set for core changes:
 ```bash
 python tools/check_core_timing_guard.py
 python scripts/generate_version.py check
-python -m platformio test -e native
+python -m platformio test -e native -e native_console
+python tools/testkit/check_copy.py
 python tools/check_cli_contract.py
 python tools/check_driver_tables.py
 python tools/check_idf_example_contract.py
 ```
+
+The console test compares a whole session with
+`test/test_console/transcript.txt` and the command list with `README.md`. After a
+wanted change it writes the new text to `.pio/`. Never edit `examples/common/testkit/`
+and `tools/testkit/`, they are copies.
 
 Build the affected examples and targets:
 

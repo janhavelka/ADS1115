@@ -1,35 +1,20 @@
 #!/usr/bin/env python3
+"""Rules of the examples that no compiler sees.
+
+The table of the console proves its commands at compile time, the test test_console runs them.
+"""
 from __future__ import annotations
 
+import configparser
 import pathlib
 import re
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-
-REQUIRED_COMMON = [
-    "BoardConfig.h",
-    "Log.h",
-    "I2cTransport.h",
-    "I2cScanner.h",
-    "CliStyle.h",
-    "HealthView.h",
-]
-
-MANDATORY_DISPATCH = {
-    "help": r'cmd\s*==\s*"help"',
-    "scan": r'cmd\s*==\s*"scan"',
-    "probe": r'cmd\s*==\s*"probe"',
-    "recover": r'cmd\s*==\s*"recover"',
-    "shutdown": r'cmd\s*==\s*"shutdown"',
-    "drv": r'cmd\s*==\s*"drv"',
-    "read": r'cmd\s*==\s*"read"',
-    "addr": r'cmd(?:\s*==\s*"addr"|\.startsWith\("addr "\))',
-    "verbose": r'cmd(?:\s*==\s*"verbose"|\.startsWith\("verbose "\))',
-    "stress": r'cmd\.startsWith\("stress"\)',
-    "job": r'cmd(?:\s*==\s*"job"|\.startsWith\("job "\))',
-    "own": r'cmd(?:\s*==\s*"own"|\.startsWith\("own "\))',
-}
+ARDUINO_MAIN = "examples/01_basic_bringup_cli/main.cpp"
+IDF_MAIN = "examples/esp_idf/basic/main/main.cpp"
+# The shared parts in testkit/ are the only code that touches Wire, i2c_master.h or a serial port.
+OWN_TRANSPORT = r"\bWire\.(?!h>)|TwoWire|endTransmission|i2c_master|driver/i2c|Serial\.(?:read|available)|fgets"
 
 
 def fail(msg: str) -> None:
@@ -37,86 +22,48 @@ def fail(msg: str) -> None:
     raise SystemExit(1)
 
 
-def ensure_exists(path: pathlib.Path, label: str) -> None:
-    if not path.exists():
-        fail(f"missing {label}: {path.as_posix()}")
+def read(name: str) -> str:
+    path = ROOT / name
+    if not path.is_file():
+        fail(f"missing {name}")
+    return path.read_text(encoding="utf-8")
 
 
 def main() -> int:
-    common_dir = ROOT / "examples" / "common"
-    bringup_main = ROOT / "examples" / "01_basic_bringup_cli" / "main.cpp"
-    owner_main = ROOT / "examples" / "02_owner_safe_poll" / "main.cpp"
-    hil_runner = ROOT / "tools" / "run_i2c_hil.py"
+    for path in (ROOT / "examples").rglob("*"):
+        if "testkit" in path.parts or path.suffix not in (".cpp", ".h"):
+            continue
+        name = path.relative_to(ROOT).as_posix()
+        code = re.sub(r"//.*", "", read(name))
+        if found := re.search(OWN_TRANSPORT, code):
+            fail(f"{name} must use the shared bus and port, not {found.group()!r}")
+        if re.search(r"while\s*\(\s*!\s*Serial", code):
+            fail(f"{name} must not wait for Serial: on the ESP32-S2 it stays false without RTS")
 
-    ensure_exists(common_dir, "common example directory")
-    ensure_exists(bringup_main, "bringup CLI example")
-    ensure_exists(owner_main, "owner example")
-    ensure_exists(hil_runner, "classified HIL runner")
+    for name in (ARDUINO_MAIN, IDF_MAIN):
+        text = read(name)
+        for token in ("Ads1115Console console({port, bus, ADS1115::GIT_COMMIT, ADS1115::GIT_STATUS,",
+                      "console.start();", "console.poll();"):
+            if token not in text:
+                fail(f"{name} must run the shared console: {token!r}")
+        if len(text.splitlines()) > 40:
+            fail(f"{name} must stay thin, commands belong into Ads1115Console.cpp")
 
-    for name in REQUIRED_COMMON:
-        ensure_exists(common_dir / name, f"common helper {name}")
+    # DTR only with TinyUSB, which sends nothing without it. For all others DTR and RTS select reset and boot mode.
+    config = configparser.ConfigParser(inline_comment_prefixes=(";",))
+    config.read_string(read("platformio.ini"))
+    if (config["env"]["monitor_rts"], config["env"]["monitor_dtr"], config["env"]["monitor_eol"]) != ("0", "0", "LF"):
+        fail("[env] must have monitor_rts = 0, monitor_dtr = 0 and monitor_eol = LF")
+    for section in config.sections():
+        if not section.startswith("env:"):
+            continue
+        env = config[section]
+        if env.get("monitor_rts", "0") != "0" or env.get("monitor_eol", "LF") != "LF":
+            fail(f"[{section}] must not change monitor_rts or monitor_eol")
+        if (env.get("monitor_dtr", "0") == "1") != ("ARDUINO_USB_MODE=0" in env.get("build_flags", "")):
+            fail(f"[{section}] needs monitor_dtr = 1 with ARDUINO_USB_MODE=0, and only then")
 
-    text = bringup_main.read_text(encoding="utf-8", errors="replace")
-    hil_runner_text = hil_runner.read_text(encoding="utf-8", errors="replace")
-    readme = (ROOT / "README.md").read_text(encoding="utf-8", errors="replace")
-
-    owner = owner_main.read_text(encoding="utf-8", errors="replace")
-    if "ads1115_bus::connect(" not in owner or re.search(r"\bWire\.(?!h>)", owner):
-        fail("the owner example must use the shared bus through ads1115_bus::connect()")
-
-    process_start = text.find("void processCommand(")
-    setup_start = text.find("\nvoid setup()", process_start)
-    if process_start < 0 or setup_start < 0:
-        fail("unable to isolate processCommand() dispatch body")
-    dispatch = text[process_start:setup_start]
-
-    for cmd, pattern in MANDATORY_DISPATCH.items():
-        if re.search(pattern, dispatch) is None:
-            fail(f"mandatory command '{cmd}' has no processCommand() dispatch branch")
-
-    if re.search(r'cmd\s*==\s*"(?:cfg|settings)"', dispatch) is None:
-        fail("either 'cfg' or 'settings' must have a processCommand() dispatch branch")
-
-    for token in (
-        "beginDriverAtAddress",
-        "activeI2cAddress",
-        'cmd.startsWith("addr ")',
-        'cmd.startsWith("wreg ")',
-        "writeRegister16",
-        "hardwareConfigDirty",
-        "marks cache dirty",
-        "requestedI2cAddress",
-        "lastAddressSelectionStatus",
-        "probeAddressRaw",
-        "Address note: requested",
-        "Address selection failed; initialized driver was left unchanged",
-        "applyCachedProfileVerified",
-        "mutateAndVerify",
-        "device.setMux",
-        "printAndAcknowledgePollResult",
-        "device.takeResult(result.token",
-        "device.isInitialized() && !device.jobActive()",
-        "DIAGNOSTIC_JOB_TIMEOUT_MS",
-        "startDiagnosticSingleShotJob",
-        "startDiagnosticApplyJob",
-        "handleOwnerCommand",
-        "makeOwnerDriverConfig",
-        "device.startInitialize",
-        "device.startRead",
-        "device.cancelActiveOperation",
-        "device.startRecover",
-        "device.startShutdown",
-        "device.unbind",
-        "kCliCancelInput",
-    ):
-        if token not in text:
-            fail(f"bringup CLI must include token: {token!r}")
-
-    cancel_branch = text.find("if (c == kCliCancelInput)")
-    line_branch = text.find("else if (c == '\\n' || c == '\\r')")
-    if cancel_branch < 0 or line_branch < 0 or cancel_branch >= line_branch:
-        fail("CLI cancel byte must discard partial input before line dispatch")
-
+    hil_runner = read("tools/run_i2c_hil.py")
     for token in (
         "TGT-{address}-MODE-RAW",
         "TGT-{address}-MODE-VOLTAGE-REJECT",
@@ -133,14 +80,14 @@ def main() -> int:
         '"own recover"',
         '"own shutdown"',
     ):
-        if token not in hil_runner_text:
+        if token not in hil_runner:
             fail(f"classified HIL runner must include token: {token!r}")
-    if '"voltage", "Read voltage in continuous mode"' in hil_runner_text:
+    if '"voltage", "Read voltage in continuous mode"' in hil_runner:
         fail("classified HIL runner must not expect scaled continuous-read success")
 
+    readme = read("README.md")
     for token in (
-        "diagnostic Arduino bring-up CLI",
-        "it is not a production bus manager",
+        "It is a diagnostic tool, not a production bus manager",
         "does not include a shared-bus mutex",
         "Raw register writes",
         "mark cache/hardware state dirty",

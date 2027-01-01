@@ -127,12 +127,15 @@ include/ADS1115/         - Public API headers only (Doxygen)
   Version.h              - Tracked, auto-generated release header (do not edit)
 src/                     - Implementation (.cpp)
 examples/
-  01_basic_bringup_cli/  - Arduino diagnostic CLI
+  01_basic_bringup_cli/  - Diagnostic console on Arduino, only the main file
   02_owner_safe_poll/    - Production owner-loop pattern
-  common/                - Live Arduino example helpers only
-  esp_idf/basic/         - Native ESP-IDF diagnostic example
-test/                    - Native Unity contract and fault-injection suite
+  common/                - Console and bus adapter for both frameworks
+  common/testkit/        - Copy of the shared console and bus, never edit it here
+  esp_idf/basic/         - Diagnostic console on ESP-IDF, only the main file
+test/test_driver/        - Native Unity contract and fault-injection suite (C++11)
+test/test_console/       - The shipped console with a model of the chip (C++17)
 tools/                   - Contract checkers and the serial HIL runner
+tools/testkit/           - Check of the copied parts, never edit it here
 scripts/                 - Version generator and the Windows PlatformIO wrapper
 docs/                    - Current contracts, open evidence, datasheet reference
 .github/workflows/       - CI
@@ -148,12 +151,13 @@ Rules:
 - No board-specific pins/bus in library code; only in `Config`.
 - Public headers only in `include/ADS1115/`.
 - Examples demonstrate usage and may use `examples/common/BoardConfig.h`.
-- Arduino examples may use Arduino APIs and `examples/common/` helpers.
-- ESP-IDF examples must be native IDF code. They must use `app_main`,
-  `driver/i2c_master.h`, `esp_timer`, FreeRTOS delays, IDF GPIO, and fixed C
-  buffers or native console APIs. They must not include Arduino example sources
-  or use `Arduino.h`, `Wire.h`, `String`, `Serial`, `TwoWire`,
-  `ArduinoCompat`, or `IdfArduinoCompat` facades.
+- The console is one source for both frameworks. Commands belong into
+  `examples/common/Ads1115Console.cpp`, one table row and one short function each.
+- Only the shared bus and port in `examples/common/testkit/` touch `Wire`,
+  `driver/i2c_master.h` and the serial port.
+- The ESP-IDF example must be native IDF code: `app_main`, and no `Arduino.h`,
+  `Wire.h`, `String`, `Serial`, `TwoWire`, `ArduinoCompat` or `IdfArduinoCompat`
+  in it or in the shared sources.
 - Keep the layout boring and predictable.
 
 ---

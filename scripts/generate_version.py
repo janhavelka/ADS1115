@@ -137,7 +137,7 @@ def _macro_prefix(namespace: str) -> str:
 def _get_git_info(project_root: Path) -> Tuple[str, str]:
     try:
         commit_result = subprocess.run(
-            ["git", "rev-parse", "--short", "HEAD"],
+            ["git", "rev-parse", "HEAD"],
             cwd=project_root,
             capture_output=True,
             text=True,
@@ -154,6 +154,8 @@ def _get_git_info(project_root: Path) -> Tuple[str, str]:
             timeout=2,
             check=False,
         )
+        if status_result.returncode != 0:
+            return commit or "unknown", "unknown"
         git_status = "dirty" if status_result.stdout.strip() else "clean"
         return commit or "unknown", git_status
     except Exception:

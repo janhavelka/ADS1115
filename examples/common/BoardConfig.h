@@ -1,73 +1,19 @@
-/**
- * @file BoardConfig.h
- * @brief Example board configuration for ESP32-S2 / ESP32-S3 reference hardware.
- *
- * These are convenience defaults for reference designs only.
- * NOT part of the library API. Override for your hardware.
- *
- * The application configures SDA and SCL. Only the optional ALERT/RDY
- * input and its read callback are passed to the diagnostic driver.
- */
-
+// Pins of the examples, for Arduino and ESP-IDF. Change them for your board.
 #pragma once
 
-#include <stdint.h>
-
-#include <Arduino.h>
-
-#include "examples/common/I2cTransport.h"
+#include <driver/gpio.h>
 
 namespace board {
 
-// ====================================================================
-// EXAMPLE DEFAULTS - ESP32-S2 / ESP32-S3 REFERENCE HARDWARE
-// ====================================================================
-// These values are NOT library defaults. They are example-only values.
-// Choose pins and bus settings for your board before initializing Wire.
-// ====================================================================
+constexpr int I2C_SDA = 8;
+constexpr int I2C_SCL = 9;
+constexpr int ALERT_RDY_PIN = -1;  // input at ALERT/RDY, -1: not connected
 
-/// @brief I2C SDA pin (data line). Example default for ESP32-S2/S3.
-static constexpr int I2C_SDA = 8;
-
-/// @brief I2C SCL pin (clock line). Example default for ESP32-S2/S3.
-static constexpr int I2C_SCL = 9;
-
-/// @brief I2C clock frequency in Hz.
-static constexpr uint32_t I2C_FREQ_HZ = 400000;
-
-/// @brief I2C timeout in milliseconds for example transactions.
-static constexpr uint16_t I2C_TIMEOUT_MS = 50;
-
-/// @brief ALERT/RDY pin from ADS1115 (open-drain).
-/// Set to -1 to disable.
-static constexpr int ALERT_RDY_PIN = -1;
-
-/// @brief Initialize I2C for examples using the default config.
-inline bool initI2c() {
-  return transport::initWire(I2C_SDA, I2C_SCL, I2C_FREQ_HZ, I2C_TIMEOUT_MS);
+inline void beginAlertPin() {
+  if (ALERT_RDY_PIN < 0) return;
+  gpio_set_direction(static_cast<gpio_num_t>(ALERT_RDY_PIN), GPIO_MODE_INPUT);
+  gpio_pullup_en(static_cast<gpio_num_t>(ALERT_RDY_PIN));  // ALERT/RDY is an open drain output
 }
-
-/// @brief Initialize ALERT/RDY pin for examples.
-inline void initAlertRdyPin() {
-  if (ALERT_RDY_PIN >= 0) {
-    pinMode(ALERT_RDY_PIN, INPUT_PULLUP);
-  }
-}
-
-/// @brief Read ALERT/RDY pin level (true = HIGH, false = LOW).
-inline bool readAlertRdyPin(int pin, void* user) {
-  (void)user;
-  return digitalRead(pin) != 0;
-}
-
-/// @brief Initialize Serial for examples.
-inline void initSerial(uint32_t baud = 115200) {
-  Serial.begin(baud);
-  // Allow native USB CDC targets (ESP32-S2/S3) to enumerate before first log.
-  const uint32_t startMs = millis();
-  while (!Serial && (millis() - startMs) < 3000U) {
-    delay(10);
-  }
-}
+inline bool readPin(int pin, void*) { return gpio_get_level(static_cast<gpio_num_t>(pin)) != 0; }
 
 }  // namespace board

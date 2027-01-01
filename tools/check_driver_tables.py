@@ -6,6 +6,7 @@
 3. Every chip function of the data sheet has its README row, and each row names
    existing calls or says why there is none.
 4. Every declared public call has a definition.
+5. The console of the examples uses every public call, or one that does the same.
 
 The check then breaks its own input in memory. Each fault must be found.
 """
@@ -53,6 +54,21 @@ CHIP_FUNCTIONS = {
     "§8.1.3 Operational status bit": "readConversionReady",
 }
 
+CONSOLE = "examples/common/Ads1115Console.cpp"
+# Second names of a call, and the call that the console uses.
+SAME_CALLS = {
+    "cancelJob": "cancelActiveOperation",
+    "conversionReady": "readConversionReady",
+    "end": "unbind",
+    "hardwareConfigDirty": "getSettings",
+    "isHardwareConfigDirty": "getSettings",
+    "isHardwareConfigUncertain": "getSettings",
+    "lastConfigApplyError": "hardwareConfigDirtyError",
+    "state": "driverState",
+    "tick": "service",
+    "writeRegister": "writeRegister16",
+}
+
 texts: dict[str, str] = {}
 
 
@@ -81,7 +97,7 @@ def compare(what: str, expected: set[str], found: set[str]) -> None:
 
 def check_constants() -> int:
     constants = CONSTANT_RE.findall(read("include/ADS1115/CommandTable.h"))
-    rows = ROW_RE.findall(read("test/test_basic.cpp"))
+    rows = ROW_RE.findall(read("test/test_driver/test_basic.cpp"))
     if not constants or len(rows) != len(set(rows)):
         fail("no constants found or a constant has two rows")
     compare("constants in the test table", set(constants), set(rows))
@@ -161,14 +177,23 @@ def check_definitions(header_code: str) -> int:
     return sum(declared.values())
 
 
+def check_console(public: set[str]) -> int:
+    used = set(re.findall(r"\badc\(\)\.(\w+)\(|\bd\.(\w+)\(", without_comments(read(CONSOLE))))
+    names = {name for pair in used for name in pair if name} & public
+    compare("public calls in the console", public, names | {
+        name for name, same in SAME_CALLS.items() if same in names})
+    return len(public)
+
+
 def check_all() -> str:
     public, header_code = public_calls()
     constants = check_constants()
     writers = check_writers(public, header_code)
     functions = check_chip_functions(public)
     definitions = check_definitions(header_code)
+    calls = check_console(public)
     return (f"{constants} constants, {writers} writing calls, {functions} chip functions, "
-            f"{definitions} definitions")
+            f"{definitions} definitions, {calls} calls in the console")
 
 
 def must_find(path: str, old: str, new: str, message: str) -> None:
@@ -206,6 +231,8 @@ def main() -> int:
                   "definition: ['isAlertRdyPinConfigured']")
         must_find(source, r"^Status ADS1115::startConversion\(\)", "Status ADS1115::other()",
                   "definition: ['startConversion']")
+        must_find(CONSOLE, r"adc\(\)\.readAlertResponse\(", "other(", "missing ['readAlertResponse']")
+        must_find(CONSOLE, r"adc\(\)\.service\(", "other(", "missing ['service', 'tick']")
     except CheckFailed as error:
         print(f"Driver table check FAILED: {error}")
         return 1

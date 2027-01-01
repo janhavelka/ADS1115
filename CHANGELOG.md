@@ -96,8 +96,48 @@ Dates follow the [published GitHub releases](https://github.com/janhavelka/ADS11
   compares both tables and the literal constant table of the native test with
   the code.
 
+- `examples/README.md`, a list of all console commands in the README, and a PC
+  test of the shipped console with a model of the chip (`native_console`).
+- New console commands: `config` with all settings of the chip, `status`,
+  `result`, `cancel`, `color`, `help <group>`, `help <command>`, `start <mux>`,
+  `latest`, `probe <addr>`, `alert`, `busreset`, `busrecover`, `invalidate` and
+  `own apply`. `cancel` stops every command that runs.
+
 ### Changed
 
+- The console is new and now the same on Arduino and ESP-IDF. It is on the shared
+  parts in `examples/common/testkit/`. Every command ends with one line that has
+  code, detail and effect, a program can send requests with a checksum, and no
+  command blocks the input. The driver codes `BUSY` and `CANCELLED` are shown as
+  `DRIVER_BUSY` and `DRIVER_CANCELLED`, because the short words belong to the
+  command that runs. `tools/run_i2c_hil.py` still speaks to the old console.
+- These console words do something else than before:
+
+  | Command | Before | Now |
+  | --- | --- | --- |
+  | `config`, `cfg` | CONFIG register and remembered settings | All settings, read from the chip |
+  | `settings` | The same as `config` | Only the remembered settings |
+  | `addr <a>` | Started the driver at this address | Only selects it, then `init` |
+  | `raw` | In continuous mode the data register, ready or not | Only a finished conversion, `latest` reads the register at once |
+  | `poll` | Said no for ever after an error of the loop | Second name of `ready`, which then says `failed` |
+  | `comp` | Mixed chip and remembered settings | Only what the chip has |
+  | `comp mode`, `comp pol`, `comp latch`, `comp queue 1`, `comp th`, `comp rdy` | Ran at once | Need `confirm`, because ALERT/RDY may switch something |
+  | `wreg`, `config write` | Ran at once | Need `confirm` |
+  | `comp disable`, `comp queue disable` | Refused during a job | End the job first |
+  | `own bind` | Kept the remembered profile, took an address | Default settings at the address of `addr` |
+  | `own poll` | Without a number too, showed the result | Needs a number, the operation shows its result at its own end |
+  | `own init`, `own read` and the others | Ended after 5 s | Wait for `own poll` or `cancel`, at most a day |
+  | `stress` | 10 cycles without a number | Needs the number |
+  | `selftest` | On ESP-IDF it left other settings | Puts everything back, also the ready pin, and compares |
+  | Numbers | Cut or wrapped when too large | Refused |
+  | Any command during a job | Partly moved the job on | `BUSY` |
+
+- The examples run I2C at 380 kHz instead of 400 kHz, because the ESP32 holds SCL
+  low for less than the 1300 ns of Fast mode at 400 kHz.
+- The Arduino monitor uses DTR only on the ESP32-S2. Elsewhere DTR and RTS select
+  reset and boot mode.
+- The version shows the full commit hash, also on ESP-IDF, and `unknown` instead
+  of `clean` when Git fails.
 - `readRaw()` in continuous mode no longer returns a value from before the last
   start or setting change. It answers `CONVERSION_NOT_READY` until a conversion
   with the present settings is done and `CONFIG_UNKNOWN` while the conversion
@@ -122,6 +162,15 @@ Dates follow the [published GitHub releases](https://github.com/janhavelka/ADS11
 
 ### Removed
 
+- Console commands `job`, `job single`, `job apply`, `job poll`, `job cancel` (use
+  `own read`, `own apply`, `own poll`, `cancel`), `own cancel` (use `cancel`),
+  `stress_mix` (its calls are in `selftest`), `verbose`, `?`, and `ch`, `diff`,
+  `gain`, `rate`, `mode` without a value (use `config` or `settings`). Commands in
+  upper case are refused.
+- The own I2C and console helpers of the examples (`I2cTransport.h`,
+  `I2cScanner.h`, `HealthView.h`, `CliStyle.h`, `Log.h` and
+  `Ads1115IdfI2cTransport`). `examples/common/Ads1115Bus.h` replaces the
+  transport for both frameworks.
 - Duplicate compatibility paths, unused example and test state, and a
   redundant serial prompt check. The HIL runner still requires a complete
   prompt for each command.

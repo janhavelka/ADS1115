@@ -7,9 +7,9 @@ rather than hardware evidence.
 
 ## Hardware and integration evidence
 
-- [ ] Requalify the Arduino diagnostic surface on ESP32-S3 using pioarduino
+- [ ] Requalify the diagnostic console on ESP32-S3 using pioarduino
   `55.03.311`, with runtime Arduino-ESP32 `3.3.11` / ESP-IDF `v5.5.5`
-  identity, CLI framing, repeated-start reads, expected-absent address error
+  identity, repeated-start reads, expected-absent address error
   handling, bounded diagnostic recovery, and a reviewable stress/soak run.
 - [ ] Validate final-board address straps, supply, pull-ups, bus speed, analog
   source impedance, protection, input limits, accuracy, saturation,

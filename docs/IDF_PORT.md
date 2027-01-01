@@ -12,11 +12,11 @@ performs transfers in that lifecycle. Starting an owner operation, cancelling,
 consuming results, `unbind()` and `end()` are bus-silent. The direct compatibility
 method `startConversion()` writes CONFIG immediately.
 
-The native example under `examples/esp_idf/basic` remains a diagnostic CLI. It
-uses `app_main`, `driver/i2c_master.h`, `esp_timer`, FreeRTOS delays, IDF GPIO,
-fixed command buffers, an external bus context, timeout propagation, and
-conservative `esp_err_t` mapping. It does not include a shared-bus mutex or
-system-wide retry/recovery policy.
+The example under `examples/esp_idf/basic` is a diagnostic console, the same
+source as on Arduino. It uses `app_main` and the shared bus and port classes of
+`examples/common/testkit/`, which are built on `driver/i2c_master.h`,
+`esp_timer`, FreeRTOS delays and the console port of ESP-IDF.
+It does not include a shared-bus mutex or system-wide retry/recovery policy.
 
 The component manifest requires ESP-IDF 5.5.5 or newer. CI builds the native
 example with that version, and for the ESP32-S3 also with 6.1. The sources
@@ -110,18 +110,20 @@ clock hook `begin()` starts at zero, the other calls at the newest time given to
 
 ## ESP-IDF Error Mapping Limits
 
-The diagnostic example's `i2c_master` APIs return broad `esp_err_t` values and
-do not prove precise address-NACK versus data-NACK classification.
+The `i2c_master` calls return broad `esp_err_t` values and do not prove an
+address NACK or a data NACK. `examples/common/Ads1115Bus.h` maps them so, and
+keeps the raw code in `detail`:
 
-| ESP-IDF result | Library mapping | Production interpretation |
+| Result of the bus class | Library mapping | Production interpretation |
 | --- | --- | --- |
-| `ESP_OK` | `Err::OK` | Transfer completed. |
-| `ESP_ERR_TIMEOUT` | `Err::I2C_TIMEOUT` | Backend timeout; does not establish target absence or the failed bus phase. |
-| `ESP_ERR_INVALID_STATE` / `ESP_ERR_INVALID_ARG` from IDF | `Err::I2C_BUS` | Adapter/backend failure; conservatively retains possible write effects. |
-| Adapter rejects missing context, address, timeout, or buffers before calling IDF | `Err::INVALID_CONFIG` / `Err::INVALID_PARAM` | No transfer was attempted. |
-| Proven address NACK | `Err::I2C_NACK_ADDR` | Use only when the selected IDF/backend can prove the address phase. |
-| Proven data NACK | `Err::I2C_NACK_DATA` | Use only when the payload phase is distinguishable. |
-| Other `esp_err_t` | `Err::I2C_ERROR`, raw code in `detail` | Conservative fallback. |
+| Transfer completed | `Err::OK` | |
+| `ESP_ERR_TIMEOUT` | `Err::I2C_TIMEOUT` | Does not establish target absence or the failed bus phase. |
+| Refused before the bus was used | `Err::INVALID_PARAM` | No transfer was attempted. |
+| No acknowledge of an address-only probe | `Err::I2C_NACK_ADDR` | The only case that proves an absent address. A transfer never gives it. |
+| Any other `esp_err_t` | `Err::I2C_ERROR` | Conservative fallback, a write may have reached the chip. |
+
+An own adapter may use `Err::I2C_NACK_ADDR` and `Err::I2C_NACK_DATA` for a
+transfer only when its backend can tell the phase.
 
 ## Verification Scope
 
