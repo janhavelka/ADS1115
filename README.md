@@ -574,7 +574,7 @@ checksum. The native test compares this list with the console.
   color <on|off>                   - [cached] Colour of the text for people
 [measure]
   read                             - [read] New conversion, wait for it (mode single)
-  read <count:1..10000>            - [read] New conversions, one row for each
+  read <count:1..10000>            - [read] New conversions, one row for each (mode single)
   start                            - [read] Start a conversion and do not wait
   start <mux:0..7>                 - [setting] Switch the input and start. read and voltage then want recover
   ready                            - [read] Is the conversion of start ready? failed: lost by an error
@@ -592,12 +592,12 @@ checksum. The native test compares this list with the console.
   rate <0..7>                      - [setting] Speed 0: 8, 1: 16 to 4: 128, 5: 250, 6: 475, 7: 860 SPS
   mode <single|cont>               - [setting] Single conversions or one after the other
   shutdown                         - [setting] Stop measuring, the chip sleeps in mode single
-  recover                          - [setting] Write the last wanted settings again and compare
+  recover                          - [setting] Write the last wanted settings again, can switch ALERT/RDY on
   invalidate                       - [setting] Tell the driver that the chip lost its settings
   health                           - [cached] Counters and last errors of the driver
 [comparator]
   comp                             - [read] Read the comparator settings from the chip
-  comp disable                     - [setting] Switch ALERT/RDY off
+  comp disable                     - [setting] Switch ALERT/RDY off, works in every state
   comp queue disable               - [setting] Switch ALERT/RDY off
   comp queue <1|2|4> confirm       - [load] ALERT/RDY on after so many conversions
   comp th <low:-32768..32767> <high:-32768..32767> confirm - [load] Limits as codes, low < high
@@ -622,8 +622,8 @@ checksum. The native test compares this list with the console.
   own                              - [cached] State of the operations that own poll moves on
   own bind                         - [setting] Bind to the address of addr, without clock and transfer
   own init                         - [setting] Write and compare the settings
-  own apply                        - [setting] Write the last good settings again
-  own recover                      - [setting] Write the last wanted settings again
+  own apply                        - [setting] Write the last good settings again, can switch ALERT/RDY on
+  own recover                      - [setting] Write the last wanted settings again, can switch ALERT/RDY on
   own shutdown                     - [setting] Stop measuring
   own read <ain:0..3>              - [setting] Switch to AINx and read once
   own poll <transfers:0..255>      - [setting] Move it on, at most 3 at a time

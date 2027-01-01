@@ -11,6 +11,11 @@
 SDA is GPIO 8, SCL is GPIO 9 and ALERT/RDY is not connected. `common/BoardConfig.h`
 changes that. Both I2C lines need pull-ups.
 
+The examples start with the chip at 0x48, ADDR at GND. For another address set the
+build define `ADS1115_I2C_ADDRESS`, for example `-DADS1115_I2C_ADDRESS=0x49`. With
+PlatformIO it stands in `build_flags`, for ESP-IDF in the environment variable
+`EXTRA_CPPFLAGS`.
+
 ## Start the console
 
 ```bash
@@ -44,6 +49,10 @@ that runs. The list is also in the [README](../README.md#console-commands).
 
 - `config` reads all settings from the chip. `settings` shows what the driver
   remembers. After `wreg` or a restart of the chip they differ until `recover`.
+- `recover`, `own recover` and `own apply` write the last wanted settings, so
+  ALERT/RDY can be on again afterwards, also if a `wreg` had switched it off.
+- `read 10` and `stress 1000` go on after a lost transfer. Any other error ends
+  them, and they never write other settings.
 - `ready` says `failed` if the regular work in the loop met an error while it
   waited for the conversion. `status` shows that error.
 - `BUSY` means that another command runs. `DRIVER_BUSY` is the `BUSY` of the driver:
@@ -67,7 +76,8 @@ on or change when it switches, and the raw writes, need `confirm`:
 ```
 
 `comp disable` never asks, ends a running command and works in every state, also
-after a raw write. `busreset`, `busrecover`
+after a raw write. If the driver is not started, it only changes the queue bits of
+the ADS1115 that has answered last, and shows its address. `busreset`, `busrecover`
 and `alert` ask too, because other devices on the bus take part.
 
 ## The owner style by hand

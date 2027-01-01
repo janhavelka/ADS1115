@@ -7,6 +7,6 @@
  "supply_mv": 3300, "wiring": "SDA 8, SCL 9, pull-ups 4k7, ADDR to GND, ALERT/RDY open", "other_devices": [],
  "allowed_classes": ["setting", "load", "bus"],
  "off": ["comp disable"], "load": {"text": "ALERT/RDY is open", "max_on_s": 60},
- "ranges": {"ain0_uv": [490000, 510000], "ain1_uv": [1180000, 1220000], "ain2_uv": [1970000, 2030000], "ain3_uv": [2950000, 3050000]},
+ "ranges": {"ain0_uv": [198000, 202000], "ain1_uv": [1180000, 1220000], "ain2_uv": [1970000, 2030000], "ain3_uv": [2950000, 3050000]},
  "operator": "initials"
 }

@@ -98,11 +98,11 @@ struct Bench {
   std::string startText;
   bool echoes = false;  // shows the lines that are typed during a job, for the transcript
 
-  explicit Bench(int alertPin = -1, bool isDead = false, testkit::I2cLines lines = testkit::I2cLines::Free)
-      : console({port, bus, "0123456789abcdef0123456789abcdef01234567", "clean", alertPin, readAlertPin}) {
+  explicit Bench(int alertPin = -1, bool isDead = false, testkit::I2cLines lines = testkit::I2cLines::Free, uint8_t address = 0x48)
+      : console({port, bus, "0123456789abcdef0123456789abcdef01234567", "clean", alertPin, readAlertPin, address}) {
     current = this;
     chip.modelConversionState = true;
-    chip.expectedAddress = 0x48;
+    chip.expectedAddress = address;
     chip.reg[0] = 8000;  // 0.5 V in the range of 2.048 V
     bus.isDead = isDead;
     bus.lines = lines;

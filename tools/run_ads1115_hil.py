@@ -42,6 +42,8 @@ def by_hand(command, *polls, end=None, beside=()):
 
 SET_OTHER = [put("config write 0x5383 confirm", mux="5", gain="1", rate="4", mode="single", **COMP_OFF, config_state="UNKNOWN"),
              put("comp th -1000 1000 confirm", low="-1000", high="1000", config_state="VERIFIED")]
+# The limits show a restart of the chip. The off command is there because "comp th" counts as a load
+START_CYCLE = [put("init", **OF_INIT), put("comp th -1000 1000 confirm", low="-1000", high="1000"), put("comp disable", comp_queue="disable")]
 CONVERT = [ask("start"), dict(command="ready", until=dict(ready="yes"), tries=20, wait_ms=50)]
 # for cases after which the driver does not know the chip until recover
 DRIVER = dict(state=["status"], own=["config_state"], free=["state", "dirty", "conversion", "service_error"])
@@ -53,7 +55,7 @@ READY = ask("status", state="READY", config_state="VERIFIED", dirty="no", servic
 def plan(bench):
     address, ranges, others = bench["probe"]["addr"], bench.get("ranges", {}), [x["addr"] for x in bench["other_devices"]]
     everybody = sorted([address, *others])
-    empty = next(a for a in ("0x4b", "0x4a", "0x49", "0x48") if a not in everybody)
+    empty = next((a for a in ("0x4b", "0x4a", "0x49", "0x48") if a not in everybody), None)
 
     def voltage(answer, saved):
         """Raw code and voltage belong together, and the voltage is in the range of its input, as far as the chip can show it."""
@@ -74,7 +76,19 @@ def plan(bench):
         """The same for a raw code alone."""
         return voltage({**answer, "uv": round(int(answer["raw"]) * int(saved["at"]["range_uv"]) / 32768)}, saved)
 
+    def stress(count, limit_ms, **more):
+        return dict(command=f"stress {count}", job=True, limit_ms=limit_ms, expect=dict(fields=dict(ok=str(count), failed="0")), judge=voltage, **more)
+
     read = ask("read", raw=[-32768, 32767], more=dict(judge=voltage, save="at"))
+    not_tested = [("color", "only changes the text for people"),
+                  ("ALERT/RDY pin", "its level needs a meter, a scope or a wire to the ESP32"),
+                  ("short loss of the supply", "outside of the soak cases it is only seen while the limits are not those after power on"),
+                  ("speed of the conversions", "needs a time base that is better than the console")]
+    not_tested += [(f"voltage at AIN{n}", "no range in the bench file") for n in range(4) if f"ain{n}_uv" not in ranges]
+    if ranges.get("ain0_uv", [0, 6144000])[1] > 250000:
+        not_tested.append(("scale of the range 0.256 V", "AIN0 is not below 0.25 V, so only the end of this range is seen"))
+    if not empty:
+        not_tested.append(("start without a chip", "all four addresses are in use"))
     return dict(
         library="ADS1115", chip="ADS1115", start_writes="config,thresholds",
         commands=BASE + [
@@ -143,7 +157,7 @@ def plan(bench):
             # ------------------------------------------------ only looks
             dict(id="start", kind="check", steps=[
                 ask("status", state="READY", config_state="VERIFIED", dirty="no", service_error="none", job="none"),
-                ask("addr", addr=address, used=address),
+                ask("addr", addr=address, used=address), ask(f"addr {address}", addr=address, used=address),
                 dict(command="config", save="start"),
                 dict(command="settings", same="start", free=["ready_mode", "ready_by_pin", "alert_level"]),
                 dict(command="comp", same="start", free=["mux", "input", "gain", "range_uv", "rate", "sps", "mode"]),
@@ -157,7 +171,7 @@ def plan(bench):
                     found=str(len(everybody)), **{f"addr.{i}" if others else "addr": a for i, a in enumerate(everybody)}))),
                 ask("probe", addr=address, identity="none"),
                 ask(f"probe {address}", addr=address),
-                ask(f"probe {empty}", "I2C_NACK_ADDR"),
+                *([ask(f"probe {empty}", "I2C_NACK_ADDR")] if empty else []),
                 dict(command="health", same="health")]),                    # none of them counts
             dict(id="read", kind="check", steps=[
                 read,
@@ -169,12 +183,12 @@ def plan(bench):
             # ------------------------------------------------ each setting
             dict(id="input", kind="write", field="mux", test_values=["3", "7"], during=[
                 step for n in range(8) for step in (put(SET_MUX[str(n)], mux=str(n)), ask("read", input=INPUTS[n], more=dict(judge=voltage)))]),
-            dict(id="gain", kind="write", field="gain", test_values=["0", "5"], during=[
+            dict(id="gain", kind="write", field="gain", test_values=["0", "5"], during=[put("ch 0", mux="4")] + [      # AIN0 is inside of every range
                 step for n in range(6) for step in (put(f"gain {n}", gain=str(n)), ask("read", range_uv=str(RANGES_UV[n]), more=dict(judge=voltage)))]),
             dict(id="rate", kind="write", field="rate", test_values=["7", "0"], during=[
                 step for n, speed in enumerate(SPEEDS) for step in (
                     put(f"rate {n}", rate=str(n)), ask("settings", sps=str(speed)), ask("timing", worst_us=[1000000 // speed, 1200000 // speed + 1000]), read,
-                    dict(command="stress 8", job=True, expect=dict(fields=dict(ok="8", failed="0")), judge=voltage))]),
+                    stress(8, 5000))]),
             dict(id="mode", kind="write", field="mode", test_values=["cont", "single"], during=[
                 put("mode single", mode="single"), read,
                 put("mode cont", mode="cont"), *CONVERT[1:], dict(command="raw", judge=code), dict(command="latest", judge=code),
@@ -187,7 +201,8 @@ def plan(bench):
             dict(id="comp_latch", kind="write", field="comp_latch", test_values=["1", "0"]),
             dict(id="comp_queue", kind="write", field="comp_queue", test_values=["2", "4"], during=[
                 put("comp queue 1 confirm", comp_queue="1"), ask("comp", comp_queue="1"), put("comp queue disable", comp_queue="disable"),
-                put("comp queue 4 confirm", comp_queue="4"), put("comp disable", comp_queue="disable"), ask("comp", comp_use="off")]),
+                put("rate 0", rate="0"), put("comp queue 4 confirm", comp_queue="4"), ask("start"),
+                put("comp disable", comp_queue="disable"), ask("comp", comp_use="off")]),       # also while a conversion runs
             dict(id="ready_pin", kind="check", steps=[
                 put("comp rdy confirm", **READY_PIN), ask("comp", comp_use="ready"), ask("settings", ready_mode="yes", more=dict(save="at")),
                 *CONVERT, dict(command="raw", judge=code),
@@ -197,8 +212,10 @@ def plan(bench):
                 put("gain 0", gain="0"), put("comp latch 1 confirm", comp_latch="1"),
                 put("comp mode trad confirm", comp_mode="trad"), put("comp th -32768 -32767 confirm", low="-32768", high="-32767"),
                 put("comp queue 1 confirm", comp_queue="1"), ask("comp", comp_use="limits"),
+                *CONVERT, ask("alert confirm", effect="changed", addr=address), ask("alert confirm", "I2C_ERROR"),
+                put("comp mode window confirm", comp_mode="window"),        # the chip only tells the side in this mode (SBAS444E 7.3.9)
                 *CONVERT, ask("alert confirm", effect="changed", addr=address, side="high"), ask("alert confirm", "I2C_ERROR"),
-                put("comp mode window confirm", comp_mode="window"), put("comp th 32766 32767 confirm", low="32766", high="32767"),
+                put("comp th 32766 32767 confirm", low="32766", high="32767"),
                 *CONVERT, ask("alert confirm", effect="changed", addr=address, side="low"), ask("alert confirm", "I2C_ERROR")]),
             # ------------------------------------------------ registers, start and stop
             dict(id="registers", kind="check", **DRIVER, steps=[
@@ -220,9 +237,10 @@ def plan(bench):
                 *SET_OTHER, put("busreset confirm", **OF_CHIP, config_state="UNKNOWN"), put("recover", **OTHER, config_state="VERIFIED"), READY]),
             dict(id="busrecover", kind="check", steps=[put("busrecover confirm"), read]),
             dict(id="selftest", kind="test", command="selftest", limit_ms=30000),
-            dict(id="absent", kind="check", state=["addr"], own=["addr", "used"], steps=[
+            *([dict(id="absent", kind="check", state=["addr"], own=["addr", "used"], steps=[
                 ask(f"addr {empty}", addr=empty, used=address), ask("init", "I2C_ERROR"), ask("status", state="UNINIT"), ask("read", "NOT_INITIALIZED"),
-                ask(f"addr {address}"), put("init", **OF_INIT), READY]),
+                ask("comp disable", effect="changed", addr=address),        # goes to the chip that has answered last
+                ask(f"addr {address}"), put("init", **OF_INIT), READY])] if empty else []),
             # ------------------------------------------------ operations that "own poll" moves on
             dict(id="owner", kind="check", state=["addr", "own"], own=["used", "clock"], free=OWN, steps=[
                 put("init", **OF_INIT), put("gain 5", gain="5"), ask("own unbind"), ask("own", bound="no", config_state="UNBOUND"), ask("read", "NOT_INITIALIZED"),
@@ -259,22 +277,17 @@ def plan(bench):
             dict(id="refused_bus", kind="check", steps=[*refused("CONFIRM_MISSING", "alert", "busreset", "busrecover"), dict(wait_ms=0, after={})]),
             # ------------------------------------------------ for a long time
             dict(id="mixed", kind="soak", cycles=10, cycle_ms=20000, fresh="ready, the bit of the chip that says the conversion has ended", cycle=[
-                # with these limits a restart of the chip is seen. The off command ends the time that a load may be on
-                put("init", **OF_INIT), put("comp th -1000 1000 confirm", low="-1000", high="1000"), put("comp disable", comp_queue="disable"), read,
-                put("mode cont", mode="cont"), *CONVERT[1:], dict(command="raw", judge=code), put("mode single", mode="single"),
+                *START_CYCLE, read, put("mode cont", mode="cont"), *CONVERT[1:], dict(command="raw", judge=code), put("mode single", mode="single"),
                 *CONVERT, dict(command="raw", judge=code), *CONVERT, dict(command="voltage", judge=voltage),
                 put("rate 0", rate="0"), read, put("rate 7", rate="7"),
-                dict(command="stress 200", job=True, limit_ms=60000, expect=dict(fields=dict(ok="200", failed="0")), judge=voltage, after={}),
+                stress(200, 60000, after={}),
                 put("gain 0", gain="0"), read, put("gain 5", gain="5"), read,
                 *by_hand("own apply", (3, "changed"), (3, "changed")), put("recover"), READY, ask("probe", addr=address), ask("health", total_failed="0")]),
-            dict(id="reads", kind="soak", command="stress {samples}", samples=2000, sample_ms=250, judge=lambda answer, saved: voltage(answer, dict(at=saved["start"]))),
+            dict(id="reads", kind="soak", cycles=8, cycle_ms=5000, fresh="the driver only takes a value of a conversion that it has started",
+                 cycle=[*START_CYCLE, read, stress(250, 40000, after={})]),
             dict(id="end", kind="check", command="health", expect=dict(fields=dict(online="yes", failures="0"))),
         ],
-        not_tested=[("color", "only changes the text for people"),
-                    ("ALERT/RDY pin", "its level needs a meter, a scope or a wire to the ESP32"),
-                    ("short loss of the supply", "is only seen while the limits are not those of the start"),
-                    ("speed of the conversions", "needs a time base that is better than the console")]
-        + [(f"voltage at AIN{n}", "no range in the bench file") for n in range(4) if f"ain{n}_uv" not in ranges],
+        not_tested=not_tested,
     )
 
 

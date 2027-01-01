@@ -381,12 +381,99 @@ void test_operations_by_hand_end_with_the_error_or_the_stop() {
   }
 }
 
+/// The driver leaves the operation of a call that waits open after some errors. Then every command said DRIVER_BUSY until a reset.
+void test_one_lost_transfer_never_blocks_the_console() {
+  const Lines starts[] = {{}, {"mode cont"}, {"comp queue 1 confirm", "invalidate"}, {"comp rdy confirm", "mode cont"}, {"wreg 1 0x0080 confirm"}, {"start 5"},
+                          {"wreg 2 0x1234 confirm"}, {"busreset confirm"}, {"config write 0x4580 confirm"}};
+  Lines lines = {"read", "read 3", "stress 3"};
+  for (const Row& row : table()) {
+    if (row.cls == testkit::Class::Setting || row.cls == testkit::Class::Load) lines.push_back(sampleOf(row));
+  }
+  size_t errors = 0;
+  for (const Lines& start : starts) {
+    for (const std::string& line : lines) {
+      const Lines during(line.rfind("own", 0) ? 0 : 12, "own poll 3");
+      uint32_t count = 0;
+      {
+        Bench b;
+        b.say(start);
+        const uint32_t from = b.bus.transfers;
+        b.say(line, during);
+        count = b.bus.transfers - from;
+      }
+      for (uint32_t i = 0; i < 4 * count; ++i) {
+        Bench b;
+        b.say(start);
+        b.bus.failFrom = b.bus.transfers + i / 4;
+        b.bus.failures = 1;
+        b.bus.chipHears = i & 1;
+        const std::string text = b.say(line, during);
+        const std::string where = (start.empty() ? line : start.back() + ", " + line) + " with an error at transfer " + std::to_string(i / 4);
+        errors += has(text, "[E]");
+        check(!b.console.adc.jobActive() && !b.console.adc.terminalResultAvailable(), where + " leaves an operation open", text);
+        b.wait(TYPING_MS);
+        if (i & 2) checkHas(b.say("comp disable"), "comp disable: OK (0), detail=0, effect=changed, verified=yes", where);
+        if (line == "own unbind" || line == "own bind") b.say("init");
+        checkHas(b.say("recover"), "recover: OK (0)", where);
+        b.chip.reg[0] = 8000;  // a reset has cleared it
+        checkHas(b.say(Lines{"mode single", "init", "read"}), "0.500000 V", where);
+      }
+    }
+  }
+  check(errors > 1000, "too few errors");
+}
+
+/// The chip never says that it is idle, so the time of the call is over while its operation is open.
+void test_a_chip_that_stays_busy_does_not_block_the_console() {
+  for (const std::string line : {"read", "read 3", "gain 1", "shutdown", "init"}) {
+    Bench b;
+    b.say("mode cont");
+    if (line[0] == 'r') b.say("mode single");
+    b.chip.configReadOrMask = cmd::MASK_OS;
+    b.chip.configReadXorMask = cmd::MASK_OS;
+    checkHas(b.say(line), ": TIMEOUT (4)", line);
+    b.chip.configReadOrMask = b.chip.configReadXorMask = 0;
+    checkHas(b.say("recover"), "recover: OK (0)", line);
+  }
+}
+
 void test_reading_goes_on_after_an_error() {
   for (const std::string line : {"read 5", "stress 5"}) {
     Bench b;
     b.bus.failFrom = b.bus.transfers + 4;
     b.bus.failures = 1;
     checkHas(b.say(line), ": I2C_TIMEOUT (12), detail=263, effect=none, ok=4, failed=1", line);
+  }
+  Bench b;
+  b.bus.failFrom = b.bus.transfers + 4;
+  b.bus.failures = 6;  // a loose wire, also the repair fails
+  checkHas(b.say("read 20"), "ok=14, failed=6");
+  checkHas(b.say("status"), "settings: VERIFIED");
+  for (uint32_t second = 1; second < 14; ++second) {  // the start of a conversion is lost, then one transfer of the repair
+    Bench c;
+    const uint32_t from = c.bus.transfers;
+    c.bus.beforeTransfer = [&](uint32_t transfer) {
+      c.bus.failFrom = transfer;
+      c.bus.failures = transfer == from || transfer == from + second;
+    };
+    checkHas(c.say("read 6"), "  6: 8000", "second error at transfer " + std::to_string(second));
+  }
+}
+
+/// They wrote the last wanted settings after any error, and so they switched ALERT/RDY on again.
+void test_reading_jobs_never_change_the_settings() {
+  for (const Lines& before : {Lines{"comp queue 1 confirm", "wreg 1 0x4583 confirm"}, Lines{"comp rdy confirm", "busreset confirm"},
+                              Lines{"comp queue 1 confirm", "wreg 2 0x1234 confirm"}, Lines{"mode cont"}, Lines{"start 5"}, Lines{"invalidate"}}) {
+    for (const std::string line : {"read 3", "stress 3"}) {
+      Bench b;
+      b.say(before);
+      b.wait(TYPING_MS);
+      const auto settings = b.settings();
+      const uint32_t writes = b.chip.writeCalls;
+      const std::string text = b.say(line);
+      check(b.settings() == settings && b.chip.writeCalls == writes, line + " writes after " + before.back(), text);
+      checkHas(text, "ok=0, failed=1", line + " after " + before.back());
+    }
   }
 }
 
@@ -487,6 +574,10 @@ void test_a_wrong_read_back_is_told() {
     checkHas(text, "READBACK_MISMATCH (16)", line);
     checkHas(text, "effect=changed, verified=no", line);
   }
+  Bench unbound;
+  unbound.say("own unbind");
+  unbound.chip.readXorMask[1] = 0x1000;
+  checkHas(unbound.say("comp disable"), "READBACK_MISMATCH (16)");
   Bench b;
   const uint32_t from = b.bus.transfers;
   b.bus.beforeTransfer = [&](uint32_t transfer) { b.chip.readXorMask[3] = transfer > from + 40 ? 1 : 0; };
@@ -548,20 +639,80 @@ void test_comp_disable_never_asks_and_ends_a_job() {
   check((b.chip.reg[1] & 3) == 3, "ALERT/RDY is still on");
 }
 
-/// The driver was busy then and refused it.
+/// The runner ends a load with it. The driver refuses a setting while it is busy, not started or without a clock.
 void test_comp_disable_works_in_every_state() {
-  for (const Lines& before : {Lines{"wreg 1 0x0080 confirm"}, Lines{"comp queue 1 confirm", "invalidate"}, Lines{"comp queue 1 confirm", "rate 0", "start"},
-                              Lines{"comp queue 1 confirm", "mode cont"}}) {
-    Bench b;
-    b.say(before);
-    check((b.chip.reg[1] & 3) == 0, before.back() + " does not leave ALERT/RDY on");
-    checkHas(b.say("comp disable"), "comp disable: OK (0), detail=0, effect=changed, verified=yes", before.back());
-    check((b.chip.reg[1] & 3) == 3, "ALERT/RDY is still on after " + before.back());
+  const std::string good = ": OK (0), detail=0, effect=changed, verified=yes", on = "comp queue 1 confirm";
+  const auto isOff = [](const Bench& b) { return (b.chip.reg[1] & 3) == 3; };
+  for (const Lines& before : {Lines{on}, Lines{"comp rdy confirm"}, Lines{"wreg 1 0x0080 confirm"}, Lines{"config write 0x4580 confirm"}, Lines{on, "invalidate"},
+                              Lines{on, "rate 0", "start"}, Lines{on, "start 5"}, Lines{on, "mode cont"}, Lines{on, "mode cont", "start"}, Lines{on, "shutdown"},
+                              Lines{on, "wreg 2 0x1234 confirm"}, Lines{on, "own unbind"}, Lines{"rate 7", "comp pol high confirm", on, "own unbind"}, Lines{"comp rdy confirm", "mode cont", "own unbind"}, Lines{on, "own bind"},
+                              Lines{on, "addr 0x4B", "init"}, Lines{on, "addr 0x4B", "own bind", "probe 0x48"}}) {
+    for (const char* line : {"comp disable", "comp queue disable"}) {
+      Bench b;
+      b.say(before);
+      check(!isOff(b), before.back() + " does not leave ALERT/RDY on");
+      const auto settings = b.settings();
+      const bool converts = b.chip.modeledConversionActive;
+      checkHas(b.say(line), good, line + (" after " + before.back()));
+      check(b.chip.modeledConversionActive == converts || b.console.adc.isInitialized(), "it starts a conversion after " + before.back());
+      check(isOff(b), "ALERT/RDY is still on after " + before.back());
+      const bool isStarted = b.console.adc.isInitialized();
+      check(isStarted || b.settings() == std::vector<uint16_t>{static_cast<uint16_t>(settings[0] | 3), settings[1], settings[2]}, "more than the queue is written after " + before.back());
+      check(isStarted || !has(before.back(), "own bind") || has(b.say(Lines{"init", "read"}), "0.500000 V"), "init after " + before.back());
+      check(isOff(b), "ALERT/RDY comes back after " + before.back());
+    }
   }
-  Bench b;
-  b.say("comp queue 1 confirm");
-  checkHas(b.say("own read 1", {"own poll 1", "comp disable"}), "comp disable: OK (0), detail=0, effect=changed, verified=yes");
-  check((b.chip.reg[1] & 3) == 3, "ALERT/RDY is still on after own read");
+  for (const size_t polls : {0, 1, 2, 5}) {
+    for (const std::string line : {"own read 1", "own init", "own apply", "own recover", "own shutdown"}) {
+      Bench b;
+      b.say(on);
+      Lines typed(polls, "own poll 1");
+      typed.push_back("comp disable");
+      std::string text = b.say(line, typed);
+      if (!has(text, "comp disable:")) text = b.say("comp disable");  // the operation had ended before
+      check(has(text, "comp disable" + good) && isOff(b), "ALERT/RDY is still on after " + line, text);
+    }
+  }
+  Bench noClock;
+  noClock.say("own bind");
+  checkHas(noClock.say("own init", Lines(12, "own poll 3")), "own init: OK (0)");
+  noClock.say("wreg 1 0x4580 confirm");
+  checkHas(noClock.say("comp disable"), good, "without a clock");
+  check(isOff(noClock), "ALERT/RDY is still on without a clock");
+}
+
+/// recover() is not the way to the off state: it writes the old settings first.
+void test_comp_disable_never_switches_on() {
+  for (const char* off : {"wreg 1 0x4583 confirm", "busreset confirm"}) {
+    Bench b;
+    b.say(Lines{"comp rdy confirm", off});
+    check((b.chip.reg[1] & 3) == 3, std::string(off) + " leaves ALERT/RDY on");
+    b.bus.beforeTransfer = [&](uint32_t) { check((b.chip.reg[1] & 3) == 3, std::string("comp disable switches ALERT/RDY on after ") + off); };
+    checkHas(b.say(Lines{"comp disable", "recover"}), "recover: OK (0)", off);
+    check((b.chip.reg[1] & 3) == 3, "recover brings it back");
+  }
+}
+
+/// The start fails, but the chip is still on from before a reset of the ESP32.
+void test_comp_disable_works_after_a_failed_start() {
+  Bench b(-1, true, testkit::I2cLines::Free, 0x4A);
+  b.chip.reg[1] = 0x8580;
+  b.bus.isDead = false;
+  checkHas(b.say("comp disable"), "addr: 0x4a");
+  check(b.chip.reg[1] == 0x8583, "ALERT/RDY is still on");
+
+  b.chip.expectedAddress = 0x4B;  // another board, the chip is found by hand
+  b.say(Lines{"addr 0x4B", "init", "comp queue 1 confirm", "addr 0x49", "own unbind"});
+  checkHas(b.say("comp disable"), "addr: 0x4b");
+  check((b.chip.reg[1] & 3) == 3, "ALERT/RDY is still on at the other address");
+}
+
+/// A chip at another address could only be used by hand, so the test runner could not start.
+void test_the_board_chooses_the_address_of_the_start() {
+  Bench b(-1, false, testkit::I2cLines::Free, 0x49);
+  checkHas(b.startText, "init: OK (0)");
+  checkHas(b.say("addr"), "selected: 0x49\n  used: 0x49");
+  checkHas(b.say("read"), "0.500000 V");
 }
 
 /// "comp th" refused the limits of the ready pin, so a program could not put them back.
@@ -618,7 +769,10 @@ int main() {
   RUN_TEST(test_selftest_survives_a_restart_of_the_chip);
   RUN_TEST(test_a_failed_setting_is_told_and_recover_repairs_it);
   RUN_TEST(test_operations_by_hand_end_with_the_error_or_the_stop);
+  RUN_TEST(test_one_lost_transfer_never_blocks_the_console);
+  RUN_TEST(test_a_chip_that_stays_busy_does_not_block_the_console);
   RUN_TEST(test_reading_goes_on_after_an_error);
+  RUN_TEST(test_reading_jobs_never_change_the_settings);
   RUN_TEST(test_reading_jobs_stop);
   RUN_TEST(test_without_a_chip_every_command_ends_and_none_invents_a_value);
   RUN_TEST(test_a_stuck_bus_is_told_at_the_start);
@@ -635,6 +789,9 @@ int main() {
   RUN_TEST(test_the_comparator_output_asks_first);
   RUN_TEST(test_comp_disable_never_asks_and_ends_a_job);
   RUN_TEST(test_comp_disable_works_in_every_state);
+  RUN_TEST(test_comp_disable_never_switches_on);
+  RUN_TEST(test_comp_disable_works_after_a_failed_start);
+  RUN_TEST(test_the_board_chooses_the_address_of_the_start);
   RUN_TEST(test_every_shown_setting_can_be_written_again);
   RUN_TEST(test_the_ready_pin_ends_the_wait);
   RUN_TEST(test_the_bus_adapter_tells_every_cause);

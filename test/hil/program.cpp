@@ -7,8 +7,9 @@
 
 namespace {
 
-/// The voltages of docs/hil/bench.example.json. AIN3 is above the range of 2.048 V.
-constexpr double INPUT_UV[] = {500000, 1200000, 2000000, 3000000};
+constexpr uint8_t ADDRESS = 0x48;
+/// The voltages of docs/hil/bench.example.json. AIN0 is inside of every range, AIN3 is above the range of 2.048 V.
+constexpr double INPUT_UV[] = {200000, 1200000, 2000000, 3000000};
 
 /// The end of a conversion: the code of the input, and the comparator that holds ALERT until the data is read.
 void convert(FakeBus& chip) {
@@ -20,7 +21,8 @@ void convert(FakeBus& chip) {
   const bool isHigh = as(cmd::REG_CONVERSION) > as(cmd::REG_HI_THRESH), isLow = as(cmd::REG_CONVERSION) < as(cmd::REG_LO_THRESH);
   const bool isOn = (chip.modeledConfig & cmd::MASK_COMP_QUE) != cmd::MASK_COMP_QUE && as(cmd::REG_LO_THRESH) < as(cmd::REG_HI_THRESH);
   const bool holds = chip.modeledConfig & cmd::MASK_COMP_LAT, isWindow = chip.modeledConfig & cmd::MASK_COMP_MODE;
-  if (isOn && holds && (isHigh || (isWindow && isLow))) chip.alertAnswer = static_cast<uint8_t>(chip.expectedAddress << 1 | isHigh);
+  // Without the window mode the side is not defined (SBAS444E 7.3.9), so this chip says "low" there
+  if (isOn && holds && (isHigh || (isWindow && isLow))) chip.alertAnswer = static_cast<uint8_t>(ADDRESS << 1 | (isHigh && isWindow));
 }
 
 }  // namespace
@@ -29,11 +31,11 @@ int main() {
   testkit::ProgramPort port;
   FakeBus chip;
   chip.modelConversionState = true;
-  chip.expectedAddress = 0x48;
+  chip.expectedAddress = ADDRESS;
   chip.convert = convert;
   ModelBus bus(chip);
   bus.beforeTransfer = [&](uint32_t) { chip.nowMs = port.now(); };
-  Ads1115Console console({port, bus, "0123456789abcdef0123456789abcdef01234567", "clean", -1, nullptr});
+  Ads1115Console console({port, bus, "0123456789abcdef0123456789abcdef01234567", "clean", -1, nullptr, ADDRESS});
   console.start();
   port.run([&] { console.poll(); });
 }

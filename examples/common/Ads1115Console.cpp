@@ -14,6 +14,7 @@ namespace {
 
 constexpr uint32_t TRANSFER_MS = 50;  // limit of one transfer
 constexpr uint32_t WAIT_MS = 2000;    // limit of one call that waits. The slowest wait of the chip is 140 ms, the rest is for commands meanwhile
+constexpr uint32_t END_MS = 2500;     // and of the command around it, with time for settled()
 
 Ads1115Console* app = nullptr;
 ads::ADS1115& adc() { return app->adc; }
@@ -65,7 +66,26 @@ bool goOn(Call& c, uint32_t ms = 0) {
 }
 
 /// The driver calls this again and again while it waits inside of a call.
-void onWait(void*) { app->console.wait(1, WAIT_MS); }
+void onWait(void*) { app->console.wait(1, END_MS); }
+
+/// Moves the operation to its end and takes its result. After an error or a cancel the driver waits without the bus until the chip
+/// must be idle. The operation of a call ends in WAIT_MS and this wait takes 140 ms, so the limit is only for a clock that stands.
+Status finish(ads::OperationResult& result) {
+  const ads::OperationToken token = adc().activeOperationToken();
+  for (const uint32_t begin = now(); adc().jobActive() && now() - begin < END_MS;) {
+    (void)adc().poll(now(), 1);
+    onWait(nullptr);
+  }
+  const Status s = adc().takeResult(token, result);
+  return s.ok() ? result.status : s;
+}
+/// For every driver call that waits. After some errors it leaves its operation open, and then every other call says BUSY.
+/// The first error stays the answer.
+Status settled(const Status& s) {
+  ads::OperationResult rest;
+  if (adc().jobActive()) (void)finish(rest);
+  return s;
+}
 
 // ---------------------------------------------------------------- registers
 constexpr unsigned field(uint16_t word, uint16_t mask, uint8_t bit) { return (word & mask) >> bit; }
@@ -142,9 +162,10 @@ Result health(Call& c) {
   return {};
 }
 /// The settings that the driver remembers. "config" reads them from the chip.
-Result settings(Call& c) {
+ads::DeviceProfile remembered() {
   const ads::Config& all = adc().getConfig();
   ads::DeviceProfile p;
+  p.i2cAddress = all.i2cAddress;
   p.defaultMux = adc().getMux();
   p.defaultGain = adc().getGain();
   p.dataRate = adc().getDataRate();
@@ -155,7 +176,11 @@ Result settings(Call& c) {
   p.comparator.queue = adc().getComparatorQueue();
   p.comparator.lowThreshold = all.compThresholdLow;
   p.comparator.highThreshold = all.compThresholdHigh;
-  const Registers wanted = registersOf(p);
+  return p;
+}
+Result settings(Call& c) {
+  const ads::Config& all = adc().getConfig();
+  const Registers wanted = registersOf(remembered());
   showInput(c, {}, wanted.config);
   showComparator(c, {}, wanted);
   c.value("ready_mode", yesNo(adc().isConversionReadyModeEnabled()));
@@ -239,9 +264,9 @@ Result busRecover(Call& c) {
 }
 
 // ---------------------------------------------------------------- measure
-Result readOne(int16_t& code, int32_t& microvolts) {
-  const Status s = adc().readBlocking(code, WAIT_MS);
-  return answer(s.ok() ? ads::rawToMicrovolts(code, adc().getGain(), microvolts) : s);
+Status readOne(int16_t& code, int32_t& microvolts) {
+  const Status s = settled(adc().readBlocking(code, WAIT_MS));
+  return s.ok() ? ads::rawToMicrovolts(code, adc().getGain(), microvolts) : s;
 }
 void showSample(Call& c, const Result& r, int16_t code, int32_t microvolts) {
   c.value("raw", r, code);
@@ -250,45 +275,44 @@ void showSample(Call& c, const Result& r, int16_t code, int32_t microvolts) {
 Result read(Call& c) {
   int16_t code = 0;
   int32_t microvolts = 0;
-  const Result r = readOne(code, microvolts);
+  const Result r = answer(readOne(code, microvolts));
   showSample(c, r, code, microvolts);
   c.value("input", r, nameOf(INPUTS, adc().getMux()));
   c.value("range_uv", r, ads::gainFullScaleMicrovolts(adc().getGain()), named("range", 6, "V"));
   return r;
 }
-uint32_t startReads(Call& c) {
+bool isBusError(Err e) { return e == Err::I2C_ERROR || (e >= Err::I2C_NACK_ADDR && e <= Err::I2C_BUS); }
+/// Gives each new conversion to show(result, code, microvolts). After a lost transfer recover() writes the settings again. That changes
+/// nothing, because the driver only starts a conversion if it has verified them. Every other error ends the job without a write:
+/// then the settings are not known, and "recover" could switch ALERT/RDY on.
+template <class ShowFunction>
+void readMany(Call& c, ShowFunction&& show) {
   const uint32_t count = static_cast<uint32_t>(c.integer(0));
   c.startSamples(count * (adc().getConversionTimeMs() + 2 * TRANSFER_MS) + WAIT_MS);
-  return count;
-}
-/// After an error the driver wants recover(). It writes the same settings again.
-Result readNext(int16_t& code, int32_t& microvolts) {
-  const Result r = readOne(code, microvolts);
-  if (!r.ok()) (void)adc().recover();
-  return r;
-}
-Result readMany(Call& c) {
-  const uint32_t count = startReads(c);
+  Status repaired;
   for (uint32_t i = 0; i < count && goOn(c); ++i) {
     int16_t code = 0;
     int32_t microvolts = 0;
-    const Result r = readNext(code, microvolts);
+    const Status s = repaired.ok() ? readOne(code, microvolts) : repaired;
+    show(answer(s), code, microvolts);
+    if (!s.ok() && !isBusError(s.code)) return;
+    if (!s.ok()) repaired = settled(adc().recover());
+  }
+}
+Result readRows(Call& c) {
+  readMany(c, [&](const Result& r, int16_t code, int32_t microvolts) {
     c.sample(r);
     c.value("raw", r, code, numbered());
     c.value("uv", r, microvolts, named("voltage", 6, "V"));
-  }
+  });
   return {};
 }
 Result stress(Call& c) {
-  const uint32_t count = startReads(c);
   Samples samples("uv", 6, "V");
-  for (uint32_t i = 0; i < count && goOn(c); ++i) {
-    int16_t code = 0;
-    int32_t microvolts = 0;
-    const Result r = readNext(code, microvolts);
+  readMany(c, [&](const Result& r, int16_t, int32_t microvolts) {
     c.sample(samples, r, microvolts);
     if (samples.count() == 100) c.row(samples);
-  }
+  });
   c.row(samples);
   return {};
 }
@@ -350,6 +374,7 @@ ads::Config setup() {
 }
 /// The driver has written all settings and has read them again.
 Result verified(Call& c, const Status& s) {
+  (void)settled(s);
   if (s.ok()) app->serviceError = {};
   c.verified(s.ok());
   return answer(s);
@@ -397,15 +422,36 @@ Result setCompLimits(Call& c) {
   const int16_t low = static_cast<int16_t>(c.integer(0)), high = static_cast<int16_t>(c.integer(1));
   return low == 0 && high == INT16_MIN ? setCompReady(c) : applied(c, adc().setThresholds(low, high));
 }
-/// Works in every state. While a conversion runs, or may run after a raw write, the driver takes no setting. recover() waits for its end.
+/// Only the queue bits change, so the chip goes on measuring.
+Status switchOff(uint8_t address) {
+  uint8_t tx[] = {cmd::REG_CONFIG, 0, 0}, rx[] = {0, 0};
+  Status s = ads1115_bus::answer(app->bus.transfer(address, tx, 1, tx + 1, 2, TRANSFER_MS));
+  if (!s.ok()) return s;
+  tx[1] &= static_cast<uint8_t>(~(cmd::MASK_OS >> 8));  // a read 1 means "idle", a written 1 would start a conversion
+  tx[2] |= cmd::COMP_QUE_DISABLE;
+  s = ads1115_bus::answer(app->bus.transfer(address, tx, 3, nullptr, 0, TRANSFER_MS));
+  if (s.ok()) s = ads1115_bus::answer(app->bus.transfer(address, tx, 1, rx, 2, TRANSFER_MS));
+  const uint16_t wanted = static_cast<uint16_t>(tx[1] << 8 | tx[2]), found = static_cast<uint16_t>(rx[0] << 8 | rx[1]);
+  return s.ok() && withoutStart(found) != wanted ? different(found) : s;
+}
+/// Works in every state, because the runner uses it to end a load. It never switches ALERT/RDY on: recover() would do that if a raw
+/// write or a restart of the chip has switched it off.
 Result comparatorOff(Call& c) {
-  Status s = adc().disableComparator();
-  if (s.code == Err::BUSY) {
-    (void)adc().invalidateDeviceState();
-    s = adc().recover();
-    if (s.ok()) s = adc().disableComparator();
+  if (!adc().isInitialized()) {
+    c.hexValue("addr", app->answered, 2);
+    return verified(c, switchOff(app->answered));
   }
-  return applied(c, s);
+  ads::DeviceProfile off = remembered();
+  off.comparator.use = ads::ComparatorUse::OFF;
+  off.comparator.queue = ads::ComparatorQueue::DISABLE;
+  const auto start = [&] { return adc().startApplyProfile(off, now(), now() + WAIT_MS, app->token); };
+  Status s = start();
+  if (s.code == Err::BUSY) {
+    (void)adc().invalidateDeviceState();  // now the driver waits until a conversion that runs or may run has ended
+    s = start();
+  }
+  ads::OperationResult result;
+  return verified(c, s.inProgress() ? finish(result) : s);
 }
 
 // ---------------------------------------------------------------- registers
@@ -436,16 +482,6 @@ Result writeConfig(Call& c) {
 Result invalidate(Call&) { return answer(adc().invalidateDeviceState()); }
 
 // ---------------------------------------------------------------- operations of the owner style
-/// Moves the operation to its end. After a cancel the driver waits without the bus until the chip is idle.
-Result finish(Call& c, ads::OperationResult& result) {
-  const ads::OperationToken token = adc().activeOperationToken();
-  while (adc().jobActive()) {
-    (void)adc().poll(now(), 1);
-    c.pause(1);
-  }
-  const Status s = adc().takeResult(token, result);
-  return answer(s.ok() ? result.status : s);
-}
 /// Only "own poll" moves this operation on, "cancel" ends it.
 Result byHand(Call& c, const Status& started) {
   if (!started.inProgress()) return answer(started);
@@ -454,7 +490,7 @@ Result byHand(Call& c, const Status& started) {
   }
   if (adc().jobActive()) c.atEnd("driver", nameOf(CANCELS, adc().cancelActiveOperation()));
   ads::OperationResult result;
-  const Result r = finish(c, result);
+  const Result r = answer(finish(result));
   c.verified(r.ok());
   if (result.sampleValid) {
     showSample(c, r, result.sample.rawCode, result.sample.microvolts);
@@ -539,7 +575,7 @@ Result waitForEnd(Call& c, const Status& started, Poll&& poll) {
     if (!goOn(c, 1)) return STOPPED;
   }
   ads::OperationResult result;
-  return finish(c, result);
+  return answer(finish(result));
 }
 
 Result testProbe(Call&) {
@@ -597,16 +633,15 @@ constexpr struct {
 } CHECKS[] = {{"probe", testProbe}, {"setters", testSetters}, {"direct", testDirect}, {"blocking", testBlocking}, {"staged", testStaged}, {"continuous", testContinuous}};
 
 /// Works whatever the test has left: a running operation, a conversion, a write that failed.
-Status restore(Call& c, const ads::DeviceProfile& profile) {
+Status restore(const ads::DeviceProfile& profile) {
   Status s;
   for (int attempt = 0; attempt < 3; ++attempt) {
     ads::OperationResult result;
-    (void)finish(c, result);
+    (void)finish(result);
     (void)adc().invalidateDeviceState();  // now the driver stops the chip before it writes
     s = adc().startApplyProfile(profile, now(), now() + WAIT_MS, app->token);
     if (!s.inProgress()) return s;
-    (void)finish(c, result);
-    s = result.status;
+    s = finish(result);
     Registers found;
     if (s.ok()) s = readRegisters(found);
     if (s.ok() && !(found == registersOf(profile))) s = different(found.config);
@@ -633,7 +668,7 @@ Result selftest(Call& c) {
     }
     c.value("passed", check.name, plain());
   }
-  const Status back = restore(c, before.profile);
+  const Status back = restore(before.profile);
   c.cleanup(answer(back));
   c.restored(back.ok());
   return r;
@@ -647,7 +682,7 @@ constexpr Row TABLE[] = {
     HELP, VERSION.alias("ver"), STATUS(showState), RESULT, CANCEL, COLOR,
 
     Row("read", "", Class::Read, "measure", "New conversion, wait for it (mode single)", read).alias("readv"),
-    Row("read", "<count:1..10000>", Class::Read, "measure", "New conversions, one row for each", readMany).example("read 10"),
+    Row("read", "<count:1..10000>", Class::Read, "measure", "New conversions, one row for each (mode single)", readRows).example("read 10"),
     Row("start", "", Class::Read, "measure", "Start a conversion and do not wait", start),
     Row("start", "<mux:0..7>", Class::Setting, "measure", "Switch the input and start. read and voltage then want recover", startAt).example("start 5"),
     Row("ready", "", Class::Read, "measure", "Is the conversion of start ready? failed: lost by an error", ready).alias("poll"),
@@ -665,12 +700,12 @@ constexpr Row TABLE[] = {
     Row("rate", "<0..7>", Class::Setting, "chip", "Speed 0: 8, 1: 16 to 4: 128, 5: 250, 6: 475, 7: 860 SPS", setRate).example("rate 4"),
     Row("mode", "<single|cont>", Class::Setting, "chip", "Single conversions or one after the other", setMode).example("mode single"),
     Row("shutdown", "", Class::Setting, "chip", "Stop measuring, the chip sleeps in mode single", shutdown),
-    Row("recover", "", Class::Setting, "chip", "Write the last wanted settings again and compare", recover),
+    Row("recover", "", Class::Setting, "chip", "Write the last wanted settings again, can switch ALERT/RDY on", recover),
     Row("invalidate", "", Class::Setting, "chip", "Tell the driver that the chip lost its settings", invalidate),
     Row("health", "", Class::Cached, "chip", "Counters and last errors of the driver", health).alias("drv,state"),
 
     Row("comp", "", Class::Read, "comparator", "Read the comparator settings from the chip", comparator),
-    Row("comp disable", "", Class::Setting, "comparator", "Switch ALERT/RDY off", comparatorOff).off(),
+    Row("comp disable", "", Class::Setting, "comparator", "Switch ALERT/RDY off, works in every state", comparatorOff).off(),
     Row("comp queue", "disable", Class::Setting, "comparator", "Switch ALERT/RDY off", comparatorOff).off(),
     Row("comp queue", "<1|2|4>", Class::Load, "comparator", "ALERT/RDY on after so many conversions", setCompQueue).change(ALERT_EFFECT).example("comp queue 1 confirm"),
     Row("comp th", "<low:-32768..32767> <high:-32768..32767>", Class::Load, "comparator", "Limits as codes, low < high", setCompLimits).change(ALERT_EFFECT).example("comp th -100 100 confirm"),
@@ -695,8 +730,8 @@ constexpr Row TABLE[] = {
     Row("own", "", Class::Cached, "owner", "State of the operations that own poll moves on", ownState),
     Row("own bind", "", Class::Setting, "owner", "Bind to the address of addr, without clock and transfer", ownBind),
     Row("own init", "", Class::Setting, "owner", "Write and compare the settings", ownInit),
-    Row("own apply", "", Class::Setting, "owner", "Write the last good settings again", ownApply),
-    Row("own recover", "", Class::Setting, "owner", "Write the last wanted settings again", ownRecover),
+    Row("own apply", "", Class::Setting, "owner", "Write the last good settings again, can switch ALERT/RDY on", ownApply),
+    Row("own recover", "", Class::Setting, "owner", "Write the last wanted settings again, can switch ALERT/RDY on", ownRecover),
     Row("own shutdown", "", Class::Setting, "owner", "Stop measuring", ownShutdown),
     Row("own read", "<ain:0..3>", Class::Setting, "owner", "Switch to AINx and read once", ownRead).example("own read 0"),
     Row("own poll", "<transfers:0..255>", Class::Setting, "owner", "Move it on, at most 3 at a time", ownPoll)
@@ -716,6 +751,7 @@ const char* cleanOf(std::string_view gitStatus) { return gitStatus == "clean" ? 
 // ---------------------------------------------------------------- the program around it
 I2cResult Ads1115Console::ReportedBus::transfer(uint8_t address, const uint8_t* tx, size_t txSize, uint8_t* rx, size_t rxSize, uint32_t limitMs) {
   const I2cResult r = owner_.board.bus.transfer(address, tx, txSize, rx, rxSize, limitMs);
+  if (r.ok() && address >= 0x48 && address <= 0x4B) owner_.answered = address;  // no general call and no alert address
   owner_.console.effect(rxSize || r.noEffect() ? Effect::None : r.ok() ? Effect::Changed : Effect::Unknown);
   return r;
 }

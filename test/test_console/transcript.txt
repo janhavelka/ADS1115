@@ -13,7 +13,7 @@
   color <on|off>                   - [cached] Colour of the text for people
 [measure]
   read                             - [read] New conversion, wait for it (mode single)
-  read <count:1..10000>            - [read] New conversions, one row for each
+  read <count:1..10000>            - [read] New conversions, one row for each (mode single)
   start                            - [read] Start a conversion and do not wait
   start <mux:0..7>                 - [setting] Switch the input and start. read and voltage then want recover
   ready                            - [read] Is the conversion of start ready? failed: lost by an error
@@ -31,12 +31,12 @@
   rate <0..7>                      - [setting] Speed 0: 8, 1: 16 to 4: 128, 5: 250, 6: 475, 7: 860 SPS
   mode <single|cont>               - [setting] Single conversions or one after the other
   shutdown                         - [setting] Stop measuring, the chip sleeps in mode single
-  recover                          - [setting] Write the last wanted settings again and compare
+  recover                          - [setting] Write the last wanted settings again, can switch ALERT/RDY on
   invalidate                       - [setting] Tell the driver that the chip lost its settings
   health                           - [cached] Counters and last errors of the driver
 [comparator]
   comp                             - [read] Read the comparator settings from the chip
-  comp disable                     - [setting] Switch ALERT/RDY off
+  comp disable                     - [setting] Switch ALERT/RDY off, works in every state
   comp queue disable               - [setting] Switch ALERT/RDY off
   comp queue <1|2|4> confirm       - [load] ALERT/RDY on after so many conversions
   comp th <low:-32768..32767> <high:-32768..32767> confirm - [load] Limits as codes, low < high
@@ -61,8 +61,8 @@
   own                              - [cached] State of the operations that own poll moves on
   own bind                         - [setting] Bind to the address of addr, without clock and transfer
   own init                         - [setting] Write and compare the settings
-  own apply                        - [setting] Write the last good settings again
-  own recover                      - [setting] Write the last wanted settings again
+  own apply                        - [setting] Write the last good settings again, can switch ALERT/RDY on
+  own recover                      - [setting] Write the last wanted settings again, can switch ALERT/RDY on
   own shutdown                     - [setting] Stop measuring
   own read <ain:0..3>              - [setting] Switch to AINx and read once
   own poll <transfers:0..255>      - [setting] Move it on, at most 3 at a time
@@ -218,7 +218,7 @@ Usage: comp th <low:-32768..32767> <high:-32768..32767> confirm
 > rate 0
 [I] rate: OK (0), detail=0, effect=changed, verified=yes
 > read
-[I] read: accepted, limit_ms=2000, cancel stops it
+[I] read: accepted, limit_ms=2500, cancel stops it
   raw: 8000
   voltage: 0.125000 V
   input: AIN1-AIN3
@@ -292,7 +292,7 @@ Usage: comp th <low:-32768..32767> <high:-32768..32767> confirm
 > comp th 5 -5 confirm
 [E] comp th: INVALID_PARAM (5), detail=0, effect=none, High threshold must exceed low threshold
 > mode cont
-[I] mode: accepted, limit_ms=2000, cancel stops it
+[I] mode: accepted, limit_ms=2500, cancel stops it
 [I] mode: OK (0), detail=0, effect=changed, verified=yes
 > raw
   raw: 8000
@@ -313,7 +313,7 @@ Usage: comp th <low:-32768..32767> <high:-32768..32767> confirm
   continuous
 [I] selftest: OK (0), detail=0, effect=changed, restored=yes
 > mode single
-[I] mode: accepted, limit_ms=2000, cancel stops it
+[I] mode: accepted, limit_ms=2500, cancel stops it
 [I] mode: OK (0), detail=0, effect=changed, verified=yes
 > reg 1
   value: 0xa9eb
@@ -356,7 +356,7 @@ Usage: comp th <low:-32768..32767> <high:-32768..32767> confirm
   job: none
 [I] status: OK (0), detail=0, effect=none
 > recover
-[I] recover: accepted, limit_ms=2000, cancel stops it
+[I] recover: accepted, limit_ms=2500, cancel stops it
 [I] recover: OK (0), detail=0, effect=changed, verified=yes
 > shutdown
 [I] shutdown: OK (0), detail=0, effect=changed, verified=yes
@@ -524,6 +524,9 @@ Usage: comp th <low:-32768..32767> <high:-32768..32767> confirm
 [E] own poll: NO_JOB (-), detail=0, effect=none, no job waits for a step
 > own unbind
 [I] own unbind: OK (0), detail=0, effect=none
+> comp disable
+  addr: 0x48
+[I] comp disable: OK (0), detail=0, effect=changed, verified=yes
 > read
   raw: not read
   voltage: not read
@@ -573,7 +576,7 @@ Usage: comp th <low:-32768..32767> <high:-32768..32767> confirm
 > busreset confirm
 [I] busreset: OK (0), detail=0, effect=changed, verified=yes
 > recover
-[I] recover: accepted, limit_ms=2000, cancel stops it
+[I] recover: accepted, limit_ms=2500, cancel stops it
 [I] recover: OK (0), detail=0, effect=changed, verified=yes
 > busrecover confirm
 [I] busrecover: OK (0), detail=0, effect=changed, verified=yes

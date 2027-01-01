@@ -177,7 +177,7 @@ void setup() {
   ads1115_bus::connect(driverConfig, bus);
   driverConfig.transferTimeoutMs = TRANSFER_TIMEOUT_MS;
 
-  profile.i2cAddress = 0x48;
+  profile.i2cAddress = board::I2C_ADDRESS;
   profile.defaultMux = ADS1115::Mux::AIN0_GND;
   profile.defaultGain = ADS1115::Gain::FSR_2_048V;
   profile.dataRate = ADS1115::DataRate::SPS_128;

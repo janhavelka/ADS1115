@@ -64,10 +64,17 @@ with one verdict. The console is a diagnostic tool, not a production bus manager
 ### What to wire
 
 One ADS1115 at SDA GPIO 8 and SCL GPIO 9 with pull-ups, supply and ground. Connect
-each input to a steady voltage between GND and VDD, for example from resistor
-dividers, and measure it with a meter. An input without a known voltage may stay
-open, then its value is not judged. Leave ALERT/RDY without a load, because the
-runner switches it. Nobody has to do anything during the run.
+each input to a steady voltage between GND and VDD and measure it there with a
+meter. AIN0 needs less than 0.25 V, so that it is inside of every range. An input
+without a known voltage may stay open, then its value is not judged. Leave
+ALERT/RDY without a load, because the runner switches it. Nobody has to do anything
+during the run.
+
+Each source needs a resistance below about 1 kOhm, for example a divider of two
+1 kOhm resistors, which has 500 Ohm. The input is a switched capacitor and loads the
+source with typically 710 kOhm in the ranges 0.512 V and 0.256 V, but with 2.4 MOhm
+or more in the larger ones (TI SBAS444E §§5.5, 7.3.2). So the value would depend on
+the range: 50 kOhm lose 7 %, 1 kOhm loses 0.14 %.
 
 ### The bench file
 
@@ -81,13 +88,21 @@ repository, one file for each chip, and change:
 | `target` | `esp32s3` or `esp32s2` |
 | `dtr` | `true` for the ESP32-S2 with Arduino (USB CDC with TinyUSB), else `false` |
 | `part` | Type, package and marking of the chip as you read them. It has no identity register, so `part_proof` stays `person` |
-| `probe` | The address that the ADDR pin selects |
+| `probe` | The address that the ADDR pin selects. For another one than 0x48 build the firmware with the define `ADS1115_I2C_ADDRESS`, see `examples/README.md` |
 | `supply_mv`, `wiring` | What you measured and connected |
 | `other_devices` | Every other device on the bus as `{"addr": "0x49", "name": "second ADS1115", "general_call_ok": true}` |
 | `allowed_classes` | Leave `bus` out if a device must not see a general call reset, and `load` if ALERT/RDY is connected to something that must not switch |
 | `load` | What is connected to ALERT/RDY, and for how many seconds it may be on |
-| `ranges` | For each input the lowest and highest voltage in microvolts, with the tolerance of source, meter and chip. Leave an open input out |
+| `ranges` | For each input the lowest and highest voltage in microvolts, see below. Leave an open input out |
 | `operator` | Your initials |
+
+For `ranges` take the voltage at the input from the meter and add to both sides:
+
+- the error of the meter and what the source drifts during the run,
+- 0.25 % of the voltage for the gain of the chip: 0.15 % error and 0.1 % between two
+  ranges, both the limit at 25 °C,
+- the source resistance divided by 710 kOhm, 0.14 % for 1 kOhm,
+- 0.6 mV for an offset of 3 steps in the range 6.144 V.
 
 ### The run
 
@@ -102,7 +117,7 @@ python tools/run_ads1115_hil.py --bench <BENCH_FILE> --port <PORT> --framework a
 The first line opens nothing and lists every command. `--framework esp-idf` is for
 the ESP-IDF example. Without `--full` or an `--allow` option the runner only reads.
 A full run takes some minutes. `--soak-cycles <N>` or `--soak-seconds <S>` makes the
-two soak cases at its end longer. `--help` lists all options.
+two soak cases at its end longer, each up to 7 days. `--help` lists all options.
 
 | Verdict | Exit code | Meaning |
 | --- | --- | --- |
@@ -145,14 +160,17 @@ recovery/resync path. Do not call an ambiguous partial write clean merely
 because a later probe succeeds.
 
 Choose the length of the soak, supply range and thermal range before running, for
-example `--soak-seconds 3600`. The number of cycles and samples is fixed before the
-start. The first bad answer of the soak with mixed commands ends it. Record start and
-end time, cycles, samples, verdict, supply and ambient temperature.
+example `--soak-seconds 3600`. The number of cycles is fixed before the start from the
+slowest allowed cycle, 20 s for the mixed soak and 5 s for the other one, so a fast
+board ends earlier. The first bad answer ends a soak. Record start and end time,
+cycles, verdict, supply and ambient temperature.
 
 The mixed soak repeats blocking and continuous reads, the slowest and fastest rate,
 the widest and narrowest range, an operation of the owner style, `recover` and
-`probe`. The second soak only reads. Neither replaces calibrated analog, ALERT/RDY,
-comparator-crossing, physical-fault, shared-bus, supply, or thermal evidence.
+`probe`. The second soak reads 250 times in each cycle. Both set limits that a restart
+of the chip loses, and compare all settings after the reads. Neither replaces
+calibrated analog, ALERT/RDY, comparator-crossing, physical-fault, shared-bus,
+supply, or thermal evidence.
 
 ## Native ESP-IDF Runs
 
@@ -174,7 +192,8 @@ substitute for these physical native-IDF runs.
 
 ## Missing-address diagnostic
 
-The runner tests a start at an empty address in its case `absent`. By hand:
+The runner tests a start at an empty address in its case `absent`, if one of the four
+addresses is free. By hand:
 
 1. Record a known populated address. Select a verified empty address, for example
    with `addr 0x4B`, and use `own bind`. Both are bus-silent. `addr` shows the

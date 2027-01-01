@@ -10,7 +10,7 @@
 namespace {
 testkit::BoardPort port;
 testkit::BoardI2c bus;
-Ads1115Console console({port, bus, ADS1115::GIT_COMMIT, ADS1115::GIT_STATUS, board::ALERT_RDY_PIN, board::readPin});
+Ads1115Console console({port, bus, ADS1115::GIT_COMMIT, ADS1115::GIT_STATUS, board::ALERT_RDY_PIN, board::readPin, board::I2C_ADDRESS});
 }  // namespace
 
 void setup() {

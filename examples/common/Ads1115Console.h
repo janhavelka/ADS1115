@@ -14,6 +14,7 @@ struct Ads1115Board {
   const char* gitStatus;  // clean, dirty or unknown
   int alertPin = -1;      // GPIO at ALERT/RDY, -1: not connected
   ADS1115::GpioReadFn readPin = nullptr;
+  uint8_t address = 0x48;  // of the chip at the start
 };
 
 /// One object per program, because the rows of the table reach it through a pointer.
@@ -47,6 +48,7 @@ class Ads1115Console {
   ReportedBus bus;
   ADS1115::ADS1115 adc;
   ADS1115::OperationToken token;
-  testkit::Result serviceError;     // first error of the regular work since the last start of a conversion
-  uint8_t selected = 0x48;          // for the next init
+  testkit::Result serviceError;      // first error of the regular work since the last start of a conversion
+  uint8_t selected = board.address;  // for the next init
+  uint8_t answered = board.address;  // the ADS1115 that has answered last
 };

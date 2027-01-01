@@ -140,6 +140,10 @@ Dates follow the [published GitHub releases](https://github.com/janhavelka/ADS11
   | Numbers | Cut or wrapped when too large | Refused |
   | Any command during a job | Partly moved the job on | `BUSY` |
 
+- The examples take the address of the chip from the build define
+  `ADS1115_I2C_ADDRESS` in `examples/common/BoardConfig.h`, 0x48 without it. The test
+  runner needs a firmware that starts with its chip, the option `--address` of the old
+  runner is gone.
 - The examples run I2C at 380 kHz instead of 400 kHz, because the ESP32 holds SCL
   low for less than the 1300 ns of Fast mode at 400 kHz.
 - The Arduino monitor uses DTR only on the ESP32-S2. Elsewhere DTR and RTS select
