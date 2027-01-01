@@ -152,7 +152,7 @@ Usage: comp th <low:-32768..32767> <high:-32768..32767> confirm
   failures in a row: 0
   total_failed: 0
   total_ok: 10
-  last good transfer at: 1385 ms
+  last good transfer at: 1384 ms
   last failed transfer at: 0 ms
   last_error: OK
   last_detail: 0
@@ -397,6 +397,7 @@ Usage: comp th <low:-32768..32767> <high:-32768..32767> confirm
   last_status: OK
   token: 0
   result_waits: no
+  clock: yes
 [I] own: OK (0), detail=0, effect=none
 > own read 2
 [I] own read: accepted, limit_ms=86400000, cancel stops it
@@ -465,6 +466,7 @@ Usage: comp th <low:-32768..32767> <high:-32768..32767> confirm
   last_status: OK
   token: 0
   result_waits: no
+  clock: no
 [I] own: OK (0), detail=0, effect=none
 > own init
 [I] own init: accepted, limit_ms=86400000, cancel stops it

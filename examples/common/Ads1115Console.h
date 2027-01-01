@@ -49,7 +49,4 @@ class Ads1115Console {
   ADS1115::OperationToken token;
   testkit::Result serviceError;     // first error of the regular work since the last start of a conversion
   uint8_t selected = 0x48;          // for the next init
-  testkit::Call* waiting = nullptr;  // the command whose driver call may wait
-  uint32_t waitsSince = 0;
-  bool isJob = false;
 };

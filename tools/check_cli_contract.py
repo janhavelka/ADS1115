@@ -63,28 +63,6 @@ def main() -> int:
         if (env.get("monitor_dtr", "0") == "1") != ("ARDUINO_USB_MODE=0" in env.get("build_flags", "")):
             fail(f"[{section}] needs monitor_dtr = 1 with ARDUINO_USB_MODE=0, and only then")
 
-    hil_runner = read("tools/run_i2c_hil.py")
-    for token in (
-        "TGT-{address}-MODE-RAW",
-        "TGT-{address}-MODE-VOLTAGE-REJECT",
-        "Read latest raw code in continuous mode",
-        "Reject scaled read in continuous mode",
-        '"raw", "Continuous latest-raw read"',
-        'CLI_CANCEL_BYTE = b"\\x18"',
-        "CLI_SYNC_BYTES = CLI_CANCEL_BYTE",
-        '"own unbind"',
-        '"own bind"',
-        '"own init"',
-        '"own read 0"',
-        '"own cancel"',
-        '"own recover"',
-        '"own shutdown"',
-    ):
-        if token not in hil_runner:
-            fail(f"classified HIL runner must include token: {token!r}")
-    if '"voltage", "Read voltage in continuous mode"' in hil_runner:
-        fail("classified HIL runner must not expect scaled continuous-read success")
-
     readme = read("README.md")
     for token in (
         "It is a diagnostic tool, not a production bus manager",

@@ -1,8 +1,8 @@
 # ADS1115 Hardware Validation Results Template
 
 Copy this file for each dated physical run. Do not commit full serial/build
-transcripts or generated runner output; store required lab evidence in the
-approved evidence system and link it from this record. Status values are
+transcripts; store required lab evidence in the approved evidence system and link
+it from this record. The `result.json` of the newest full run is stored in `docs/hil/`. Status values are
 `Pending`, `Pass`, `Fail`, `Blocked`, and
 `Not applicable`. The `Pending` rows below are copy-time placeholders, not the
 repository's live backlog; current unfinished work is in [`OPEN_ITEMS.md`](OPEN_ITEMS.md).
@@ -19,7 +19,7 @@ repository's live backlog; current unfinished work is in [`OPEN_ITEMS.md`](OPEN_
 | pioarduino release from build log (Arduino) | |
 | Arduino-ESP32 and bundled ESP-IDF from CLI, or native `idf.py --version` | |
 | Host OS and tool versions | |
-| Exact build/flash/HIL commands | |
+| Exact build, flash and test runner commands | |
 | Compact results file / physical-reference location | |
 
 ## Hardware and Integration Setup
@@ -58,8 +58,8 @@ List one row per tested setup/family. Split a family when results differ.
 | Area | Required case | Status | Concise observed result | Evidence ID |
 | --- | --- | --- | --- | --- |
 | Identity | Clean commit/version/build match | Pending | | |
-| Arduino HIL | ESP32-S2 targeted and exhaustive runs | Pending | | |
-| Arduino HIL | ESP32-S3 targeted and exhaustive runs | Pending | | |
+| Test runner, Arduino | ESP32-S2, full run | Pending | | |
+| Test runner, Arduino | ESP32-S3, full run | Pending | | |
 | Address | Physical `0x48`, `0x49`, `0x4A`, `0x4B` straps | Pending | | |
 | Address | Expected-absent and unplugged device | Pending | | |
 | Analog | 4 single-ended and 4 differential MUX choices | Pending | | |
@@ -70,8 +70,8 @@ List one row per tested setup/family. Split a family when results differ.
 | Fault | Stuck SDA/SCL, unplug/replug, brownout/reset | Pending | | |
 | Trust/recovery | Raw/partial/ambiguous write, dirty state, resync | Pending | | |
 | Shared bus | Contention, deadlines, cancellation, task cadence | Pending | | |
-| Native ESP-IDF | ESP32-S2 physical run | Pending | | |
-| Native ESP-IDF | ESP32-S3 physical run | Pending | | |
+| Test runner, ESP-IDF | ESP32-S2, full run | Pending | | |
+| Test runner, ESP-IDF | ESP32-S3, full run | Pending | | |
 | Endurance | Predeclared nominal soak and worst-rate stress | Pending | | |
 | Final board | Electrical, analog, disconnect, calibration acceptance | Pending | | |
 

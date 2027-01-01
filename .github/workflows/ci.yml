@@ -90,6 +90,9 @@ jobs:
       - name: Run native tests
         run: pio test -e native -e native_console
 
+      - name: Run the hardware test plan against the model of the chip
+        run: python test/hil/run.py
+
   esp-idf-build:
     name: esp-idf-build (${{ matrix.check }})
     runs-on: ubuntu-latest
@@ -141,10 +144,10 @@ jobs:
       - name: Compare driver tables with the code
         run: python tools/check_driver_tables.py
 
-      - name: Check ADS1115 HIL runner parser
+      - name: Check the hardware test plan and its stored results
         run: |
-          python tools/run_i2c_hil.py --parser-test
-          python tools/run_i2c_hil.py --dry-run --address 0x48 --address 0x49 --suite targeted
+          python tools/run_ads1115_hil.py --bench docs/hil/bench.example.json --dry-run --full
+          python tools/testkit/check_results.py
 
       - name: Enforce ESP-IDF example contract
         run: python tools/check_idf_example_contract.py

@@ -7,10 +7,10 @@ rather than hardware evidence.
 
 ## Hardware and integration evidence
 
-- [ ] Requalify the diagnostic console on ESP32-S3 using pioarduino
-  `55.03.311`, with runtime Arduino-ESP32 `3.3.11` / ESP-IDF `v5.5.5`
-  identity, repeated-start reads, expected-absent address error
-  handling, bounded diagnostic recovery, and a reviewable stress/soak run.
+- [ ] Make a full run of `tools/run_ads1115_hil.py` on ESP32-S3 and ESP32-S2 with
+  Arduino-ESP32 `3.3.11` (pioarduino `55.03.311`) and with ESP-IDF, with known
+  voltages at all inputs and a long soak. Until now the runner has only met the model
+  of the chip. The SMBus alert response is new and has never been tried on a chip.
 - [ ] Validate final-board address straps, supply, pull-ups, bus speed, analog
   source impedance, protection, input limits, accuracy, saturation,
   disconnection, and calibration for every supported production profile.

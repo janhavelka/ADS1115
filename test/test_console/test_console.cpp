@@ -548,6 +548,32 @@ void test_comp_disable_never_asks_and_ends_a_job() {
   check((b.chip.reg[1] & 3) == 3, "ALERT/RDY is still on");
 }
 
+/// The driver was busy then and refused it.
+void test_comp_disable_works_in_every_state() {
+  for (const Lines& before : {Lines{"wreg 1 0x0080 confirm"}, Lines{"comp queue 1 confirm", "invalidate"}, Lines{"comp queue 1 confirm", "rate 0", "start"},
+                              Lines{"comp queue 1 confirm", "mode cont"}}) {
+    Bench b;
+    b.say(before);
+    check((b.chip.reg[1] & 3) == 0, before.back() + " does not leave ALERT/RDY on");
+    checkHas(b.say("comp disable"), "comp disable: OK (0), detail=0, effect=changed, verified=yes", before.back());
+    check((b.chip.reg[1] & 3) == 3, "ALERT/RDY is still on after " + before.back());
+  }
+  Bench b;
+  b.say("comp queue 1 confirm");
+  checkHas(b.say("own read 1", {"own poll 1", "comp disable"}), "comp disable: OK (0), detail=0, effect=changed, verified=yes");
+  check((b.chip.reg[1] & 3) == 3, "ALERT/RDY is still on after own read");
+}
+
+/// "comp th" refused the limits of the ready pin, so a program could not put them back.
+void test_every_shown_setting_can_be_written_again() {
+  Bench b;
+  b.say("comp rdy confirm");
+  const auto before = b.settings();
+  b.say(Lines{"comp th -1000 1000 confirm", "comp disable"});
+  checkHas(b.say("comp th 0 -32768 confirm"), "verified=yes");
+  check(b.settings() == before, "the ready pin is not back");
+}
+
 void test_the_ready_pin_ends_the_wait() {
   Bench b(4);
   checkHas(b.say("comp rdy confirm"), "verified=yes");
@@ -608,6 +634,8 @@ int main() {
   RUN_TEST(test_addr_changes_only_the_next_init);
   RUN_TEST(test_the_comparator_output_asks_first);
   RUN_TEST(test_comp_disable_never_asks_and_ends_a_job);
+  RUN_TEST(test_comp_disable_works_in_every_state);
+  RUN_TEST(test_every_shown_setting_can_be_written_again);
   RUN_TEST(test_the_ready_pin_ends_the_wait);
   RUN_TEST(test_the_bus_adapter_tells_every_cause);
   return UNITY_END();

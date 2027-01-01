@@ -56,8 +56,8 @@ def main() -> int:
     require_token(cmake, 'set(common "../../../common")')
     for source in SHARED_SOURCES:
         require_token(cmake, f'"${{common}}/{source}"')
-    require_token(cmake, "git_info.cmake")
-    require_token(f"{EXAMPLE}/main/main.cpp", '#include "git_info.h"')
+    require_token(cmake, 'include("${common}/testkit/testkit_git.cmake")')
+    require_token(cmake, "testkit_git(${COMPONENT_LIB} ADS1115)")
     for name, lines in SETTINGS.items():
         for line in lines:
             require_token(f"{EXAMPLE}/{name}", line)

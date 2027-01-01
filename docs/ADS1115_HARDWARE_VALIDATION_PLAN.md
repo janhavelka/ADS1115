@@ -12,9 +12,10 @@ firmware commit, hardware, wiring, instruments, command, observed result, and
 evidence location. ADS1115 has no identity register, so a successful probe and
 configuration readback prove only reachability and plausibility.
 
-Do not commit full serial transcripts, generated runner summaries, firmware
-dumps, or superseded fixture notes. Store required lab evidence in the approved
-evidence system and record its stable reference in the dated result.
+Do not commit full serial transcripts, firmware dumps, or superseded fixture
+notes. Store required lab evidence in the approved evidence system and record its
+stable reference in the dated result. Only the `result.json` of the newest full
+run for each target and framework is stored, as `docs/hil/<run_id>.json`.
 
 ## Record Identity Before Testing
 
@@ -54,40 +55,71 @@ the start and with `version`. A build from a package without Git shows `unknown`
 Then link the clean checkout, build log, image hash and flash log in the results.
 Keep dirty or untraceable runs for diagnostics only.
 
-## Digital CLI Runs
+## Runs with the Hardware Test Runner
 
-The diagnostic console is an operator surface, not a production bus manager. First validate the runner without hardware:
+`tools/run_ads1115_hil.py` sends every command of the diagnostic console to a
+board, compares the answers and all settings, puts the old settings back and ends
+with one verdict. The console is a diagnostic tool, not a production bus manager.
+
+### What to wire
+
+One ADS1115 at SDA GPIO 8 and SCL GPIO 9 with pull-ups, supply and ground. Connect
+each input to a steady voltage between GND and VDD, for example from resistor
+dividers, and measure it with a meter. An input without a known voltage may stay
+open, then its value is not judged. Leave ALERT/RDY without a load, because the
+runner switches it. Nobody has to do anything during the run.
+
+### The bench file
+
+Copy `docs/hil/bench.example.json` to a place outside of the
+repository, one file for each chip, and change:
+
+| Field | What to write |
+| --- | --- |
+| `board` | The six digits that `version` shows as `board` |
+| `label` | Your name for the board, as it is written on it |
+| `target` | `esp32s3` or `esp32s2` |
+| `dtr` | `true` for the ESP32-S2 with Arduino (USB CDC with TinyUSB), else `false` |
+| `part` | Type, package and marking of the chip as you read them. It has no identity register, so `part_proof` stays `person` |
+| `probe` | The address that the ADDR pin selects |
+| `supply_mv`, `wiring` | What you measured and connected |
+| `other_devices` | Every other device on the bus as `{"addr": "0x49", "name": "second ADS1115", "general_call_ok": true}` |
+| `allowed_classes` | Leave `bus` out if a device must not see a general call reset, and `load` if ALERT/RDY is connected to something that must not switch |
+| `load` | What is connected to ALERT/RDY, and for how many seconds it may be on |
+| `ranges` | For each input the lowest and highest voltage in microvolts, with the tolerance of source, meter and chip. Leave an open input out |
+| `operator` | Your initials |
+
+### The run
+
+Flash the console from a clean checkout, press reset, close every terminal and run
+from this same checkout (`pyserial` is needed for a port):
 
 ```text
-python tools/run_i2c_hil.py --parser-test
-python tools/run_i2c_hil.py --dry-run --address 0x48 --address 0x49 --suite targeted
+python tools/run_ads1115_hil.py --bench <BENCH_FILE> --dry-run --full
+python tools/run_ads1115_hil.py --bench <BENCH_FILE> --port <PORT> --framework arduino --full
 ```
 
-Live serial runs require the Python `pyserial` package. Use a separate output
-directory for each run. Adjust address arguments to the physical setup,
-list known-absent addresses explicitly, transfer any
-required evidence to approved storage, then remove generated local output.
+The first line opens nothing and lists every command. `--framework esp-idf` is for
+the ESP-IDF example. Without `--full` or an `--allow` option the runner only reads.
+A full run takes some minutes. `--soak-cycles <N>` or `--soak-seconds <S>` makes the
+two soak cases at its end longer. `--help` lists all options.
 
-```text
-python tools/run_i2c_hil.py --port <PORT> --address 0x48 --address 0x49 --absent-address 0x4A --absent-address 0x4B --suite targeted --stop-on-fail --out <EVIDENCE_DIR>
-python tools/run_i2c_hil.py --port <PORT> --address 0x48 --address 0x49 --absent-address 0x4A --absent-address 0x4B --suite exhaustive --benchmark --stop-on-fail --out <EVIDENCE_DIR>
-```
+| Verdict | Exit code | Meaning |
+| --- | --- | --- |
+| PASS | 0 | Everything that the options allow ran and was good, and the settings are as before |
+| FAIL | 1 | Board, chip or library did something wrong, for example a restart or a late answer |
+| BLOCKED | 2 | Nothing was tested, for example wrong firmware or a wrong bench file |
+| INCONCLUSIVE | 3 | Nobody can tell, for example after Ctrl+C or a lost port |
 
-Check the contract, evidence and final verdicts. The contract covers only
-CLI-observable behavior. `EVIDENCE_REQUIRED` leaves physical verification open
-even when the process exits successfully. Use `--fail-on-evidence-required`
-to make that verdict fail an automated run. Preserve coarse transport mappings
-as observed. A generic read failure cannot establish an address NACK.
+`result.json` in `hil_logs/<run_id>/` has every step and in `not_tested` what this
+run says nothing about. A PASS does not replace the electrical, analog, timing and
+fault evidence below. If a run was killed, `--restore-from <FOLDER>` puts the
+settings back.
 
-Add `--health-after-command` to capture timestamped, cache-only `drv` output
-after each framed command except `drv` itself, including failed device
-operations. Snapshots retain state, counters and last-error details without I2C, owner polls
-or result consumption. They add serial overhead but never shorten an existing
-quiet interval. Snapshot failures fail the associated command; lost framing or
-a reset skips the snapshot until the runner's normal synchronization/cleanup.
-Snapshots appear in the raw transcript and do not count as workload operations.
-The CLI displays a zero timestamp as `never`. Check the counters too, because
-an event can occur at time zero or without a direct clock hook.
+CI runs the same plan against the console with a model of the chip, and again with
+one fault each that must not pass: `python test/hil/run.py`. With `--program <FILE>`
+it only builds this console, which the runner takes with its own `--program <FILE>`.
+This is no hardware evidence.
 
 ## Electrical and Analog Procedure
 
@@ -112,40 +144,15 @@ fault, record the physical action, transaction stage when known, exact returned
 recovery/resync path. Do not call an ambiguous partial write clean merely
 because a later probe succeeds.
 
-Choose positive soak duration, consecutive-failure limit, maximum command
-latency, supply range, and thermal range before running. The runner rejects
-duplicate or overlapping present/absent addresses and benchmark requests on a
-suite that does not execute benchmarks. A typical automated command is:
+Choose the length of the soak, supply range and thermal range before running, for
+example `--soak-seconds 3600`. The number of cycles and samples is fixed before the
+start. The first bad answer of the soak with mixed commands ends it. Record start and
+end time, cycles, samples, verdict, supply and ambient temperature.
 
-```text
-python tools/run_i2c_hil.py --port <PORT> --address <ADDR> --suite exhaustive --benchmark --soak --soak-duration-s <SECONDS> --soak-max-consecutive-failures <LIMIT> --soak-max-latency-s <SECONDS> --out <EVIDENCE_DIR>
-```
-
-Record start/end time, duration, cycles and commands, classified results,
-maximum and mean latency, reset reason, final health/trust state, supply, and
-ambient temperature. Serial disconnects and host exceptions are failures or
-invalidated runs, not implicit passes.
-
-The repeated soak workload is an endurance subset: blocking and continuous
-reads, boundary gain/rate changes, scalar stress, a staged single-shot job,
-health/probe, and recovery. The exhaustive prerequisite covers the other CLI
-contracts once; neither phase replaces calibrated analog, ALERT/RDY,
+The mixed soak repeats blocking and continuous reads, the slowest and fastest rate,
+the widest and narrowest range, an operation of the owner style, `recover` and
+`probe`. The second soak only reads. Neither replaces calibrated analog, ALERT/RDY,
 comparator-crossing, physical-fault, shared-bus, supply, or thermal evidence.
-For multiple populated addresses, one invocation shares the requested duration
-across them; run a separate soak per address when the duration applies to each
-device.
-
-At every normal, timeout, failure-threshold, or handled-interrupt exit, the
-runner performs a bounded epilogue: re-synchronize framing, cancel staged work,
-use a zero-budget poll to anchor any required post-callback quiet interval,
-wait beyond the worst-case 8-SPS conversion bound, and require a terminal or
-inactive result. Only then may it recover each populated address, restore
-single-shot mode, gain 2 and rate 4, and capture final settings and health. If
-reconciliation cannot be proven terminal, the runner stops before unsafe device
-reuse and records the remaining cleanup as `NOT_RUN`. Any failed epilogue step
-fails the soak. The summary distinguishes completed and partial cycles, lists
-per-command counts and worst latency, and retains bounded individual failure
-rows; commands skipped by `--stop-on-fail` are also recorded as `NOT_RUN`.
 
 ## Native ESP-IDF Runs
 
@@ -166,6 +173,8 @@ needed to support electrical claims. CI builds and Arduino runs do not
 substitute for these physical native-IDF runs.
 
 ## Missing-address diagnostic
+
+The runner tests a start at an empty address in its case `absent`. By hand:
 
 1. Record a known populated address. Select a verified empty address, for example
    with `addr 0x4B`, and use `own bind`. Both are bus-silent. `addr` shows the

@@ -10,7 +10,7 @@ qualification. The open items list tracks outstanding hardware evidence.
 | [`../README.md`](../README.md) | User guide, owner-safe API contract, examples, and reproducible checks. |
 | [`OPEN_ITEMS.md`](OPEN_ITEMS.md) | Outstanding hardware and integration evidence only. |
 | [`IDF_PORT.md`](IDF_PORT.md) | ESP-IDF adapter ownership, timeout, and error-mapping contract. |
-| [`ADS1115_HARDWARE_VALIDATION_PLAN.md`](ADS1115_HARDWARE_VALIDATION_PLAN.md) | Procedure for physical validation, including the evidence-retention rule. |
+| [`ADS1115_HARDWARE_VALIDATION_PLAN.md`](ADS1115_HARDWARE_VALIDATION_PLAN.md) | Procedure for physical validation: the hardware test runner, its bench file, and the evidence-retention rule. |
 | [`ADS1115_HARDWARE_VALIDATION_RESULTS_TEMPLATE.md`](ADS1115_HARDWARE_VALIDATION_RESULTS_TEMPLATE.md) | Dated hardware-result template. |
 | [`../CHANGELOG.md`](../CHANGELOG.md) | Release history and migration notes. |
 

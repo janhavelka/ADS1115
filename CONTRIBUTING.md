@@ -49,11 +49,15 @@ python tools/testkit/check_copy.py
 python tools/check_cli_contract.py
 python tools/check_driver_tables.py
 python tools/check_idf_example_contract.py
+python test/hil/run.py
+python tools/run_ads1115_hil.py --bench docs/hil/bench.example.json --dry-run --full
+python tools/testkit/check_results.py
 ```
 
 The console test compares a whole session with
 `test/test_console/transcript.txt` and the command list with `README.md`. After a
-wanted change it writes the new text to `.pio/`. Never edit `examples/common/testkit/`
+wanted change it writes the new text to `.pio/`. A new command also needs its row and
+a case in `tools/run_ads1115_hil.py`, else `test/hil/run.py` fails. Never edit `examples/common/testkit/`
 and `tools/testkit/`, they are copies.
 
 Build the affected examples and targets:
@@ -64,8 +68,8 @@ python -m platformio run -e owner_safe_s3 -e owner_safe_s2
 ```
 
 Native ESP-IDF changes also require both configured IDF target builds. Hardware
-claims require dated evidence from the current commit and exact fixture; parser
-tests and dry-runs are not HIL evidence. Evidence retention is defined in
+claims require dated evidence from the current commit and exact fixture; dry runs
+and runs against the model of the chip are no such evidence. Evidence retention is defined in
 [`docs/ADS1115_HARDWARE_VALIDATION_PLAN.md`](docs/ADS1115_HARDWARE_VALIDATION_PLAN.md).
 
 ## Commits And Pull Requests

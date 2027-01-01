@@ -66,7 +66,8 @@ on or change when it switches, and the raw writes, need `confirm`:
 > comp disable
 ```
 
-`comp disable` never asks, and it ends a running command. `busreset`, `busrecover`
+`comp disable` never asks, ends a running command and works in every state, also
+after a raw write. `busreset`, `busrecover`
 and `alert` ask too, because other devices on the bus take part.
 
 ## The owner style by hand
@@ -81,3 +82,6 @@ every step can be watched, and stopped with `cancel`:
 > own poll 3
 > own poll 3
 ```
+
+After `own bind` the driver has no clock (`own` shows it), so `read` and `stress` want
+`init` first.

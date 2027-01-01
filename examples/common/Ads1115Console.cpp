@@ -14,7 +14,6 @@ namespace {
 
 constexpr uint32_t TRANSFER_MS = 50;  // limit of one transfer
 constexpr uint32_t WAIT_MS = 2000;    // limit of one call that waits. The slowest wait of the chip is 140 ms, the rest is for commands meanwhile
-constexpr uint32_t QUIET_MS = 50;     // after that a waiting command becomes a job, so that the console goes on (K12)
 
 Ads1115Console* app = nullptr;
 ads::ADS1115& adc() { return app->adc; }
@@ -66,28 +65,7 @@ bool goOn(Call& c, uint32_t ms = 0) {
 }
 
 /// The driver calls this again and again while it waits inside of a call.
-void onWait(void*) {
-  app->board.port.sleep();
-  Call* const c = app->waiting;
-  if (!c || (!app->isJob && now() - app->waitsSince < QUIET_MS)) return;
-  if (!app->isJob) c->startJob(WAIT_MS);
-  app->isJob = true;
-  c->keepGoing();  // a stop counts after the call, because the driver has no safe place to leave it
-}
-/// For rows with a driver call that may wait.
-template <Function F>
-Result slow(Call& c) {
-  app->waiting = &c;
-  app->waitsSince = now();
-  app->isJob = false;
-  const Result r = F(c);
-  app->waiting = nullptr;
-  return r;
-}
-void startJob(Call& c, uint32_t limitMs) {
-  app->isJob = true;
-  c.startJob(limitMs);
-}
+void onWait(void*) { app->console.wait(1, WAIT_MS); }
 
 // ---------------------------------------------------------------- registers
 constexpr unsigned field(uint16_t word, uint16_t mask, uint8_t bit) { return (word & mask) >> bit; }
@@ -196,7 +174,7 @@ Result timing(Call& c) {
 
 // ---------------------------------------------------------------- bus
 Result scan(Call& c) {
-  startJob(c, 60000);
+  c.startJob(60000);
   Result first;
   uint32_t found = 0;
   for (uint8_t address = 0x08; address <= 0x77 && goOn(c); ++address) {
@@ -280,7 +258,6 @@ Result read(Call& c) {
 }
 uint32_t startReads(Call& c) {
   const uint32_t count = static_cast<uint32_t>(c.integer(0));
-  app->isJob = true;
   c.startSamples(count * (adc().getConversionTimeMs() + 2 * TRANSFER_MS) + WAIT_MS);
   return count;
 }
@@ -383,7 +360,7 @@ Result applied(Call& c, const Status& written) { return verified(c, written.ok()
 Result init(Call& c) { return verified(c, adc().begin(setup())); }
 Result startChip(Call& c) {
   const Result r = freeBus();
-  return r.ok() ? slow<init>(c) : r;
+  return r.ok() ? init(c) : r;
 }
 Result recover(Call& c) { return verified(c, adc().recover()); }
 Result shutdown(Call& c) { return verified(c, adc().shutdown()); }
@@ -414,9 +391,22 @@ Result setCompMode(Call& c) { return applied(c, adc().setComparatorMode(static_c
 Result setCompPolarity(Call& c) { return applied(c, adc().setComparatorPolarity(static_cast<ads::ComparatorPolarity>(c.choice(0)))); }
 Result setCompLatch(Call& c) { return applied(c, adc().setComparatorLatch(static_cast<ads::ComparatorLatch>(c.integer(0)))); }
 Result setCompQueue(Call& c) { return applied(c, adc().setComparatorQueue(static_cast<ads::ComparatorQueue>(c.choice(0)))); }
-Result setCompLimits(Call& c) { return applied(c, adc().setThresholds(static_cast<int16_t>(c.integer(0)), static_cast<int16_t>(c.integer(1)))); }
 Result setCompReady(Call& c) { return verified(c, adc().enableConversionReadyPin()); }
-Result comparatorOff(Call& c) { return applied(c, adc().disableComparator()); }
+/// Also takes the limits of the ready pin, so that everything "config" shows can be written again.
+Result setCompLimits(Call& c) {
+  const int16_t low = static_cast<int16_t>(c.integer(0)), high = static_cast<int16_t>(c.integer(1));
+  return low == 0 && high == INT16_MIN ? setCompReady(c) : applied(c, adc().setThresholds(low, high));
+}
+/// Works in every state. While a conversion runs, or may run after a raw write, the driver takes no setting. recover() waits for its end.
+Result comparatorOff(Call& c) {
+  Status s = adc().disableComparator();
+  if (s.code == Err::BUSY) {
+    (void)adc().invalidateDeviceState();
+    s = adc().recover();
+    if (s.ok()) s = adc().disableComparator();
+  }
+  return applied(c, s);
+}
 
 // ---------------------------------------------------------------- registers
 Result sameWord(Call& c, Status s, uint8_t reg, uint16_t wanted) {
@@ -487,6 +477,7 @@ Result ownState(Call& c) {
   c.value("last_status", nameOf(ERRORS, adc().lastJobStatus().code));
   c.value("token", adc().activeOperationToken().value);
   c.value("result_waits", yesNo(adc().terminalResultAvailable()));
+  c.value("clock", yesNo(adc().getConfig().nowMs != nullptr));  // only init gives it. Without it read ends with INVALID_CONFIG
   return {};
 }
 /// With the default settings, so a comparator that was on for another chip is off.
@@ -624,7 +615,7 @@ Status restore(Call& c, const ads::DeviceProfile& profile) {
   return s;
 }
 Result selftest(Call& c) {
-  startJob(c, 20000);
+  c.startJob(20000);
   ads::AppliedProfileSnapshot before;
   Registers found;
   Status s = adc().getAppliedProfile(before);
@@ -655,8 +646,8 @@ constexpr const char* RAW_EFFECT = "the register is written without a check. It 
 constexpr Row TABLE[] = {
     HELP, VERSION.alias("ver"), STATUS(showState), RESULT, CANCEL, COLOR,
 
-    Row("read", "", Class::Read, "measure", "New conversion, wait for it (mode single)", slow<read>).alias("readv"),
-    Row("read", "<count:1..10000>", Class::Read, "measure", "New conversions, one row for each", slow<readMany>).example("read 10"),
+    Row("read", "", Class::Read, "measure", "New conversion, wait for it (mode single)", read).alias("readv"),
+    Row("read", "<count:1..10000>", Class::Read, "measure", "New conversions, one row for each", readMany).example("read 10"),
     Row("start", "", Class::Read, "measure", "Start a conversion and do not wait", start),
     Row("start", "<mux:0..7>", Class::Setting, "measure", "Switch the input and start. read and voltage then want recover", startAt).example("start 5"),
     Row("ready", "", Class::Read, "measure", "Is the conversion of start ready? failed: lost by an error", ready).alias("poll"),
@@ -664,29 +655,29 @@ constexpr Row TABLE[] = {
     Row("latest", "", Class::Read, "measure", "Read the data register, ready or not", latest),
     Row("voltage", "", Class::Read, "measure", "Read the voltage when it is ready (mode single)", voltage),
 
-    Row("init", "", Class::Setting, "chip", "Start the driver at the address of addr, default settings", slow<init>).alias("begin"),
+    Row("init", "", Class::Setting, "chip", "Start the driver at the address of addr, default settings", init).alias("begin"),
     Row("config", "", Class::Read, "chip", "Read all settings from the chip", config).alias("cfg"),
     Row("settings", "", Class::Cached, "chip", "Settings that the driver remembers, level at ALERT/RDY", settings),
     Row("timing", "", Class::Cached, "chip", "Times and step of the remembered settings", timing),
-    Row("ch", "<ain:0..3>", Class::Setting, "chip", "Input AINx to GND", slow<setSingleEnded>).example("ch 0"),
-    Row("diff", "<pair:0..3>", Class::Setting, "chip", "Inputs 0: AIN0-AIN1, 1: 0-3, 2: 1-3, 3: 2-3", slow<setDifferential>).example("diff 0"),
-    Row("gain", "<0..5>", Class::Setting, "chip", "Range 0: 6.144, 1: 4.096, 2: 2.048 to 5: 0.256 V", slow<setGain>).example("gain 2"),
-    Row("rate", "<0..7>", Class::Setting, "chip", "Speed 0: 8, 1: 16 to 4: 128, 5: 250, 6: 475, 7: 860 SPS", slow<setRate>).example("rate 4"),
-    Row("mode", "<single|cont>", Class::Setting, "chip", "Single conversions or one after the other", slow<setMode>).example("mode single"),
-    Row("shutdown", "", Class::Setting, "chip", "Stop measuring, the chip sleeps in mode single", slow<shutdown>),
-    Row("recover", "", Class::Setting, "chip", "Write the last wanted settings again and compare", slow<recover>),
+    Row("ch", "<ain:0..3>", Class::Setting, "chip", "Input AINx to GND", setSingleEnded).example("ch 0"),
+    Row("diff", "<pair:0..3>", Class::Setting, "chip", "Inputs 0: AIN0-AIN1, 1: 0-3, 2: 1-3, 3: 2-3", setDifferential).example("diff 0"),
+    Row("gain", "<0..5>", Class::Setting, "chip", "Range 0: 6.144, 1: 4.096, 2: 2.048 to 5: 0.256 V", setGain).example("gain 2"),
+    Row("rate", "<0..7>", Class::Setting, "chip", "Speed 0: 8, 1: 16 to 4: 128, 5: 250, 6: 475, 7: 860 SPS", setRate).example("rate 4"),
+    Row("mode", "<single|cont>", Class::Setting, "chip", "Single conversions or one after the other", setMode).example("mode single"),
+    Row("shutdown", "", Class::Setting, "chip", "Stop measuring, the chip sleeps in mode single", shutdown),
+    Row("recover", "", Class::Setting, "chip", "Write the last wanted settings again and compare", recover),
     Row("invalidate", "", Class::Setting, "chip", "Tell the driver that the chip lost its settings", invalidate),
     Row("health", "", Class::Cached, "chip", "Counters and last errors of the driver", health).alias("drv,state"),
 
     Row("comp", "", Class::Read, "comparator", "Read the comparator settings from the chip", comparator),
-    Row("comp disable", "", Class::Setting, "comparator", "Switch ALERT/RDY off", slow<comparatorOff>).off(),
-    Row("comp queue", "disable", Class::Setting, "comparator", "Switch ALERT/RDY off", slow<comparatorOff>).off(),
-    Row("comp queue", "<1|2|4>", Class::Load, "comparator", "ALERT/RDY on after so many conversions", slow<setCompQueue>).change(ALERT_EFFECT).example("comp queue 1 confirm"),
-    Row("comp th", "<low:-32768..32767> <high:-32768..32767>", Class::Load, "comparator", "Limits as codes, low < high", slow<setCompLimits>).change(ALERT_EFFECT).example("comp th -100 100 confirm"),
-    Row("comp mode", "<trad|window>", Class::Load, "comparator", "Above high until below low, or outside", slow<setCompMode>).change(ALERT_EFFECT).example("comp mode window confirm"),
-    Row("comp pol", "<low|high>", Class::Load, "comparator", "Active level of ALERT/RDY", slow<setCompPolarity>).change(ALERT_EFFECT).example("comp pol low confirm"),
-    Row("comp latch", "<0..1>", Class::Load, "comparator", "1: ALERT/RDY stays until data is read", slow<setCompLatch>).change(ALERT_EFFECT).example("comp latch 0 confirm"),
-    Row("comp rdy", "", Class::Load, "comparator", "ALERT/RDY shows the end of each conversion", slow<setCompReady>).change(ALERT_EFFECT),
+    Row("comp disable", "", Class::Setting, "comparator", "Switch ALERT/RDY off", comparatorOff).off(),
+    Row("comp queue", "disable", Class::Setting, "comparator", "Switch ALERT/RDY off", comparatorOff).off(),
+    Row("comp queue", "<1|2|4>", Class::Load, "comparator", "ALERT/RDY on after so many conversions", setCompQueue).change(ALERT_EFFECT).example("comp queue 1 confirm"),
+    Row("comp th", "<low:-32768..32767> <high:-32768..32767>", Class::Load, "comparator", "Limits as codes, low < high", setCompLimits).change(ALERT_EFFECT).example("comp th -100 100 confirm"),
+    Row("comp mode", "<trad|window>", Class::Load, "comparator", "Above high until below low, or outside", setCompMode).change(ALERT_EFFECT).example("comp mode window confirm"),
+    Row("comp pol", "<low|high>", Class::Load, "comparator", "Active level of ALERT/RDY", setCompPolarity).change(ALERT_EFFECT).example("comp pol low confirm"),
+    Row("comp latch", "<0..1>", Class::Load, "comparator", "1: ALERT/RDY stays until data is read", setCompLatch).change(ALERT_EFFECT).example("comp latch 0 confirm"),
+    Row("comp rdy", "", Class::Load, "comparator", "ALERT/RDY shows the end of each conversion", setCompReady).change(ALERT_EFFECT),
 
     Row("reg", "<reg:0..3>", Class::Read, "registers", "Data, config, low limit, high limit", showRegister).example("reg 1"),
     Row("wreg", "<reg:1..3> <value:0..65535>", Class::Load, "registers", "Raw write, after it the driver wants recover", writeRegister).change(RAW_EFFECT).example("wreg 2 0x8000 confirm"),
@@ -713,8 +704,8 @@ constexpr Row TABLE[] = {
         .step("own init,own apply,own recover,own shutdown,own read"),
     Row("own unbind", "", Class::Setting, "owner", "Forget chip and settings, no transfer", ownUnbind),
 
-    Row("stress", "<count:1..100000>", Class::Read, "tests", "Many reads, one row for 100", slow<stress>).example("stress 1000"),
-    Row("selftest", "", Class::Setting, "tests", "All kinds of calls, ALERT/RDY off meanwhile", slow<selftest>),
+    Row("stress", "<count:1..100000>", Class::Read, "tests", "Many reads, one row for 100", stress).example("stress 1000"),
+    Row("selftest", "", Class::Setting, "tests", "All kinds of calls, ALERT/RDY off meanwhile", selftest),
 };
 static_assert(firstBadRow(TABLE) == -1);
 

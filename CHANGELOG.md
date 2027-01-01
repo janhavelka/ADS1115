@@ -110,7 +110,14 @@ Dates follow the [published GitHub releases](https://github.com/janhavelka/ADS11
   code, detail and effect, a program can send requests with a checksum, and no
   command blocks the input. The driver codes `BUSY` and `CANCELLED` are shown as
   `DRIVER_BUSY` and `DRIVER_CANCELLED`, because the short words belong to the
-  command that runs. `tools/run_i2c_hil.py` still speaks to the old console.
+  command that runs.
+- The hardware test runner is new: `tools/run_ads1115_hil.py`, a table of cases on
+  the shared runner in `tools/testkit/`. It sends every command of the console on
+  both frameworks, compares all settings after each change, puts them back and gives
+  one verdict with an exit code. A restart, a late answer, a missing sample or a
+  setting that is not back can no longer pass. The voltages at the inputs come from a
+  bench file. CI runs it against the console with a model of the chip, good and with
+  faults. `tools/run_i2c_hil.py` and its suites are gone.
 - These console words do something else than before:
 
   | Command | Before | Now |
@@ -123,7 +130,8 @@ Dates follow the [published GitHub releases](https://github.com/janhavelka/ADS11
   | `comp` | Mixed chip and remembered settings | Only what the chip has |
   | `comp mode`, `comp pol`, `comp latch`, `comp queue 1`, `comp th`, `comp rdy` | Ran at once | Need `confirm`, because ALERT/RDY may switch something |
   | `wreg`, `config write` | Ran at once | Need `confirm` |
-  | `comp disable`, `comp queue disable` | Refused during a job | End the job first |
+  | `comp disable`, `comp queue disable` | Refused during a job, during a conversion and after a raw write | Work in every state and end the job first |
+  | `comp th 0 -32768` | Refused | The limits of the ready pin, the same as `comp rdy` |
   | `own bind` | Kept the remembered profile, took an address | Default settings at the address of `addr` |
   | `own poll` | Without a number too, showed the result | Needs a number, the operation shows its result at its own end |
   | `own init`, `own read` and the others | Ended after 5 s | Wait for `own poll` or `cancel`, at most a day |

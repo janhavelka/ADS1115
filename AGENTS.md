@@ -134,8 +134,9 @@ examples/
   esp_idf/basic/         - Diagnostic console on ESP-IDF, only the main file
 test/test_driver/        - Native Unity contract and fault-injection suite (C++11)
 test/test_console/       - The shipped console with a model of the chip (C++17)
-tools/                   - Contract checkers and the serial HIL runner
-tools/testkit/           - Check of the copied parts, never edit it here
+test/hil/                - The hardware test plan against that console, good and with faults
+tools/                   - Contract checkers and run_ads1115_hil.py, the hardware test plan
+tools/testkit/           - Copy of the shared test runner, never edit it here
 scripts/                 - Version generator and the Windows PlatformIO wrapper
 docs/                    - Current contracts, open evidence, datasheet reference
 .github/workflows/       - CI

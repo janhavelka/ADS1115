@@ -1,6 +1,4 @@
 // Diagnostic console of the ADS1115 on ESP-IDF. Its commands are in examples/common/Ads1115Console.cpp.
-#include "git_info.h"  // before ADS1115.h, which has "unknown" without it
-
 #include "Ads1115Console.h"
 #include "BoardConfig.h"
 #include "testkit/testkit_i2c_port.h"

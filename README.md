@@ -696,7 +696,8 @@ compares both tables with the code.
 
 Check the [CI runs](https://github.com/janhavelka/ADS1115/actions/workflows/ci.yml)
 for the exact revision you plan to use. The workflow covers native tests of
-the driver and of the shipped console with a model of the chip,
+the driver and of the shipped console with a model of the chip, the hardware
+test plan against that console, good and with faults,
 four Arduino firmware builds, two native ESP-IDF targets, documentation and
 package validation.
 
@@ -736,8 +737,9 @@ python tools/testkit/check_copy.py
 python tools/check_cli_contract.py
 python tools/check_driver_tables.py
 python tools/check_idf_example_contract.py
-python tools/run_i2c_hil.py --parser-test
-python tools/run_i2c_hil.py --dry-run --address 0x48 --address 0x49 --suite targeted
+python test/hil/run.py
+python tools/run_ads1115_hil.py --bench docs/hil/bench.example.json --dry-run --full
+python tools/testkit/check_results.py
 doxygen Doxyfile
 python -m platformio run -e esp32s3dev
 python -m platformio run -e esp32s2dev
@@ -756,6 +758,8 @@ reference files remain outside the consumer archive.
 
 For board qualification, use the evidence checklist in [`docs/OPEN_ITEMS.md`](docs/OPEN_ITEMS.md) and the procedure in
 [`docs/ADS1115_HARDWARE_VALIDATION_PLAN.md`](docs/ADS1115_HARDWARE_VALIDATION_PLAN.md).
+It says how to wire a board and how to run `tools/run_ads1115_hil.py`. No result of
+this runner is stored yet.
 
 ## Documentation
 

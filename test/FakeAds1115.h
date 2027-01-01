@@ -43,6 +43,8 @@ struct FakeBus {
   bool modeledConversionActive = false;
   bool modeledStopAfterConversion = false;
   uint32_t modeledConversionCompleteMs = 0;
+  uint16_t modeledConfig = 0;                    // Settings of the conversion that runs now.
+  void (*convert)(FakeBus& bus) = nullptr;       // Puts the result of modeledConfig into reg[0].
   int16_t tracedLow[8] = {};
   int16_t tracedHigh[8] = {};
   uint8_t tracedPairs = 0;
@@ -69,8 +71,17 @@ inline void updateFakeConversionState(FakeBus& bus) {
       static_cast<int32_t>(bus.nowMs - bus.modeledConversionCompleteMs) < 0) {
     return;
   }
-  if (bus.modeledStopAfterConversion ||
-      (bus.reg[cmd::REG_CONFIG] & cmd::MASK_MODE) != cmd::MODE_CONTINUOUS) {
+  const bool stops = bus.modeledStopAfterConversion ||
+                     (bus.reg[cmd::REG_CONFIG] & cmd::MASK_MODE) != cmd::MODE_CONTINUOUS;
+  if (!stops && bus.nowMs - bus.modeledConversionCompleteMs >=
+                    fakeConversionTimeMs(bus.reg[cmd::REG_CONFIG])) {
+    bus.modeledConfig = bus.reg[cmd::REG_CONFIG];  // Nobody looked for more than one conversion.
+  }
+  if (bus.convert != nullptr) {
+    bus.convert(bus);
+  }
+  bus.modeledConfig = bus.reg[cmd::REG_CONFIG];
+  if (stops) {
     bus.modeledConversionActive = false;
     bus.modeledStopAfterConversion = false;
     bus.reg[cmd::REG_CONFIG] |= cmd::OS_IDLE;
@@ -100,6 +111,7 @@ inline void applyFakeConfigWrite(FakeBus& bus, uint16_t value) {
     bus.modeledConversionActive = true;
     bus.modeledStopAfterConversion = !continuous;
     bus.modeledConversionCompleteMs = bus.nowMs + fakeConversionTimeMs(value);
+    bus.modeledConfig = value;
     bus.reg[cmd::REG_CONFIG] &= static_cast<uint16_t>(~cmd::MASK_OS);
   } else {
     bus.modeledConversionActive = false;
@@ -221,6 +233,9 @@ inline Status fakeWriteRead(uint8_t address, const uint8_t* txData, size_t txLen
   updateFakeConversionState(*bus);
   uint8_t reg = txData[0];
   uint16_t value = bus->reg[reg];
+  if (reg == cmd::REG_CONVERSION && bus->convert != nullptr) {
+    bus->alertAnswer = 0;  // Reading the data ends a latched alert.
+  }
   if (fault == WRONG_DATA) {
     value ^= 0x0020U;
   }
